@@ -49,8 +49,8 @@ const baseAutomation: AutomationConfig = {
   honestAiDisclosure: true,
   sensitiveTopicPause: true,
   maxRepliesPerHour: 30,
-  activeAiModel: 'llama3.1:8b',
-  ollamaBaseUrl: 'http://127.0.0.1:11434',
+  activeAiModel: 'glm-5.3-flash',
+  ollamaBaseUrl: 'https://ollama.com',
   updatedAt: '2026-12-01T00:00:00.000Z',
 };
 

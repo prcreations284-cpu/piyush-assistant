@@ -3,6 +3,8 @@ build/
 dist/
 coverage/
 data/
+bun.lock
+bun.lockb
 .playwright-cli/
 .DS_Store
 *.log

@@ -12,7 +12,7 @@ services:
       - key: NODE_ENV
         value: production
       - key: OLLAMA_BASE_URL
-        value: http://127.0.0.1:11434
+        value: https://ollama.com
       - key: OLLAMA_API_KEY
         sync: false
       - key: SESSION_ENCRYPTION_KEY

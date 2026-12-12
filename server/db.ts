@@ -122,7 +122,7 @@ export function initDatabase(): void {
       sensitive_topic_pause INTEGER NOT NULL,
       max_replies_per_hour INTEGER NOT NULL,
       active_ai_model TEXT NOT NULL,
-      ollama_base_url TEXT NOT NULL DEFAULT 'http://127.0.0.1:11434',
+      ollama_base_url TEXT NOT NULL DEFAULT 'https://ollama.com',
       updated_at TEXT NOT NULL
     );
 
@@ -304,11 +304,12 @@ function seedInitialData(): void {
   }
 
   try {
-    db.exec("ALTER TABLE automation_config ADD COLUMN ollama_base_url TEXT NOT NULL DEFAULT 'http://127.0.0.1:11434'");
+    db.exec("ALTER TABLE automation_config ADD COLUMN ollama_base_url TEXT NOT NULL DEFAULT 'https://ollama.com'");
   } catch {
     // Column already exists
   }
-  db.exec("UPDATE automation_config SET active_ai_model = 'llama3.1:8b' WHERE active_ai_model LIKE 'gemini%'");
+  db.exec("UPDATE automation_config SET active_ai_model = 'glm-5.3-flash' WHERE active_ai_model LIKE 'gemini%' OR active_ai_model = 'llama3.1:8b'");
+  db.exec("UPDATE automation_config SET ollama_base_url = 'https://ollama.com' WHERE ollama_base_url = 'http://127.0.0.1:11434'");
 
   const hasAutomation = db.prepare('SELECT COUNT(*) as count FROM automation_config').get() as { count: number };
   if (hasAutomation.count === 0) {
@@ -318,7 +319,7 @@ function seedInitialData(): void {
         quiet_hours_start, quiet_hours_end, honest_ai_disclosure, sensitive_topic_pause,
         max_replies_per_hour, active_ai_model, ollama_base_url, updated_at
       ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run('assisted', 0, 8, 1, '23:00', '07:30', 1, 1, 30, 'llama3.1:8b', 'http://127.0.0.1:11434', now);
+    `).run('assisted', 0, 8, 1, '23:00', '07:30', 1, 1, 30, 'glm-5.3-flash', 'https://ollama.com', now);
   }
 
   const hasSession = db.prepare('SELECT COUNT(*) as count FROM telegram_session').get() as { count: number };
@@ -606,7 +607,7 @@ export function getAutomationConfig(): AutomationConfig {
     sensitiveTopicPause: Boolean(row.sensitive_topic_pause),
     maxRepliesPerHour: Number(row.max_replies_per_hour),
     activeAiModel: String(row.active_ai_model),
-    ollamaBaseUrl: String(row.ollama_base_url || 'http://127.0.0.1:11434'),
+    ollamaBaseUrl: String(row.ollama_base_url || 'https://ollama.com'),
     updatedAt: String(row.updated_at),
   };
 }

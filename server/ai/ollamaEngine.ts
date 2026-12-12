@@ -1,3 +1,4 @@
+import { Ollama } from 'ollama';
 import { buildGenderGrammarDirective } from '../engine/decisionEngine.ts';
 import type { PreEvaluationPlan } from '../engine/decisionEngine.ts';
 import type {
@@ -8,20 +9,68 @@ import type {
   PersonalityConfig,
 } from '../types.ts';
 
+export const DEFAULT_OLLAMA_HOST = 'https://ollama.com';
+export const DEFAULT_OLLAMA_MODEL = 'glm-5.3-flash';
+
 function resolveOllamaBaseUrl(overrideUrl?: string): string {
-  const raw = (overrideUrl || process.env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434').trim();
+  const raw = (overrideUrl || process.env.OLLAMA_BASE_URL || DEFAULT_OLLAMA_HOST).trim();
   return raw.replace(/\/+$/, '');
 }
 
-function buildOllamaHeaders(): Record<string, string> {
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-  };
-  const apiKey = process.env.OLLAMA_API_KEY;
-  if (apiKey && apiKey !== 'MY_OLLAMA_API_KEY') {
-    headers.Authorization = `Bearer ${apiKey}`;
+function getOllamaApiKey(): string {
+  const apiKey = (process.env.OLLAMA_API_KEY || '').trim();
+  if (!apiKey || apiKey === 'MY_OLLAMA_API_KEY') return '';
+  return apiKey;
+}
+
+function isOllamaCloudHost(baseUrl: string): boolean {
+  try {
+    return new URL(baseUrl).hostname === 'ollama.com';
+  } catch {
+    return baseUrl.includes('ollama.com');
   }
-  return headers;
+}
+
+export function createOllamaClient(baseUrlOverride?: string): {
+  client: Ollama;
+  baseUrl: string;
+  hasApiKey: boolean;
+} {
+  const baseUrl = resolveOllamaBaseUrl(baseUrlOverride);
+  const apiKey = getOllamaApiKey();
+  const client = new Ollama({
+    host: baseUrl,
+    ...(apiKey ? { headers: { Authorization: `Bearer ${apiKey}` } } : {}),
+  });
+  return { client, baseUrl, hasApiKey: Boolean(apiKey) };
+}
+
+function formatOllamaError(err: unknown, baseUrl: string, model?: string): Error {
+  const errObj = err as { status_code?: number; message?: string };
+  const status = errObj?.status_code;
+  const rawMessage = errObj?.message || String(err);
+
+  if (status === 401) {
+    return new Error(
+      `Ollama API returned 401 Unauthorized. Check that OLLAMA_API_KEY is set and valid.`
+    );
+  }
+  if (status === 402) {
+    return new Error(
+      `Ollama API returned 402 Payment Required. Add usage credits to your Ollama Cloud account.`
+    );
+  }
+  if (status === 404) {
+    return new Error(
+      `Ollama API returned 404 Not Found for model "${model || DEFAULT_OLLAMA_MODEL}" at ${baseUrl}.`
+    );
+  }
+  if (status === 429) {
+    return new Error(
+      `Ollama API returned 429 Too Many Requests. Usage limit reached; please retry later.`
+    );
+  }
+  return new Error(`Ollama API error at ${baseUrl}: ${rawMessage}`);
 }
 
 export async function listOllamaModels(baseUrlOverride?: string): Promise<{
@@ -30,22 +79,9 @@ export async function listOllamaModels(baseUrlOverride?: string): Promise<{
   models: string[];
   error?: string;
 }> {
-  const baseUrl = resolveOllamaBaseUrl(baseUrlOverride);
+  const { client, baseUrl } = createOllamaClient(baseUrlOverride);
   try {
-    const res = await fetch(`${baseUrl}/api/tags`, {
-      method: 'GET',
-      headers: buildOllamaHeaders(),
-      signal: AbortSignal.timeout(4000),
-    });
-    if (!res.ok) {
-      return {
-        reachable: false,
-        baseUrl,
-        models: [],
-        error: `Ollama returned HTTP ${res.status}`,
-      };
-    }
-    const data = (await res.json()) as { models?: Array<{ name: string }> };
+    const data = await client.list();
     return {
       reachable: true,
       baseUrl,
@@ -61,48 +97,32 @@ export async function listOllamaModels(baseUrlOverride?: string): Promise<{
   }
 }
 
-async function callOllamaChat(params: {
-  baseUrl: string;
-  model: string;
+export async function callOllamaChat(params: {
+  baseUrl?: string;
+  model?: string;
   messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string; images?: string[] }>;
   jsonMode?: boolean;
 }): Promise<string> {
-  let res: Response;
-  try {
-    res = await fetch(`${params.baseUrl}/api/chat`, {
-      method: 'POST',
-      headers: buildOllamaHeaders(),
-      body: JSON.stringify({
-        model: params.model,
-        messages: params.messages,
-        stream: false,
-        ...(params.jsonMode ? { format: 'json' } : {}),
-      }),
-      signal: AbortSignal.timeout(60000),
-    });
-  } catch (err) {
+  const { client, baseUrl, hasApiKey } = createOllamaClient(params.baseUrl);
+  const model = (params.model || DEFAULT_OLLAMA_MODEL).trim();
+
+  if (isOllamaCloudHost(baseUrl) && !hasApiKey) {
     throw new Error(
-      `Could not connect to Ollama API at ${params.baseUrl} (${(err as Error).message}). Ensure Ollama is running (ollama serve) or update the Ollama Base URL.`
+      'OLLAMA_API_KEY is missing. Set OLLAMA_API_KEY in .env (or server environment) before calling https://ollama.com.'
     );
   }
 
-  const bodyText = await res.text();
-  if (!res.ok) {
-    let parsedErr = bodyText;
-    try {
-      const parsed = JSON.parse(bodyText) as { error?: string };
-      if (parsed.error) parsedErr = parsed.error;
-    } catch {
-      // keep raw text
-    }
-    throw new Error(`Ollama API error (${res.status}): ${parsedErr}`);
+  try {
+    const response = await client.chat({
+      model,
+      messages: params.messages,
+      stream: false,
+      ...(params.jsonMode ? { format: 'json' } : {}),
+    });
+    return (response.message?.content ?? '').trim();
+  } catch (err) {
+    throw formatOllamaError(err, baseUrl, model);
   }
-
-  const data = JSON.parse(bodyText) as {
-    message?: { content?: string };
-    response?: string;
-  };
-  return (data.message?.content ?? data.response ?? '').trim();
 }
 
 export interface GenerateReplyContext {
@@ -239,7 +259,7 @@ Generate the exact replyText to send (or present for approval), and optionally e
 `.trim();
 
   const baseUrl = resolveOllamaBaseUrl(automation.ollamaBaseUrl);
-  const modelName = automation.activeAiModel || 'llama3.1:8b';
+  const modelName = automation.activeAiModel || DEFAULT_OLLAMA_MODEL;
 
   const rawText = await callOllamaChat({
     baseUrl,
@@ -278,7 +298,7 @@ export async function analyzeTrainingMaterial(params: {
   suggestedPairs: Array<{ inputText: string; preferredReply: string }>;
 }> {
   const baseUrl = resolveOllamaBaseUrl(params.baseUrl);
-  const model = params.modelName || 'llama3.1:8b';
+  const model = params.modelName || DEFAULT_OLLAMA_MODEL;
 
   const prompt = `Analyze this personal communication sample / Telegram export / screenshot. Extract any visible text, summarize the speaker's vocabulary, sentence structure, language mix (Hindi/English/Hinglish), humour, and tone, and propose up to 3 clean Input -> Preferred Reply training pairs.
 

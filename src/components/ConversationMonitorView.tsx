@@ -195,8 +195,8 @@ export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = (
             {ollamaDiscovery && (
               <span className="text-xs text-slate-500">
                 {ollamaDiscovery.reachable
-                  ? `Ollama Connected · ${ollamaDiscovery.models.length} local model${ollamaDiscovery.models.length === 1 ? '' : 's'} detected`
-                  : `Ollama Offline (${ollamaDiscovery.baseUrl})`}
+                  ? `Ollama Connected · ${ollamaDiscovery.models.length} model${ollamaDiscovery.models.length === 1 ? '' : 's'} available`
+                  : `Ollama Unreachable (${ollamaDiscovery.baseUrl})`}
               </span>
             )}
           </div>
@@ -211,7 +211,7 @@ export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = (
                 required
                 value={autoForm.ollamaBaseUrl}
                 onChange={(e) => setAutoForm({ ...autoForm, ollamaBaseUrl: e.target.value })}
-                placeholder="http://127.0.0.1:11434"
+                placeholder="https://ollama.com"
                 className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-mono"
               />
             </div>
@@ -226,18 +226,18 @@ export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = (
                 required
                 value={autoForm.activeAiModel}
                 onChange={(e) => setAutoForm({ ...autoForm, activeAiModel: e.target.value })}
-                placeholder="llama3.1:8b"
+                placeholder="glm-5.3-flash"
                 className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-mono"
               />
               <datalist id="ollama-model-options">
                 {Array.from(
                   new Set([
+                    'glm-5.3-flash',
                     ...(ollamaDiscovery?.models || []),
-                    'llama3.1:8b',
+                    'gemma4:31b',
+                    'glm-5.4',
+                    'deepseek-v4.1-flash',
                     'qwen2.5:7b',
-                    'gemma2:9b',
-                    'mistral:7b',
-                    'llama3.2-vision:11b',
                   ])
                 ).map((modelName) => (
                   <option key={modelName} value={modelName} />

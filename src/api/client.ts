@@ -208,7 +208,7 @@ export const api = {
     request<{ reachable: boolean; baseUrl: string; models: string[]; error?: string }>(
       '/api/ollama/models',
       undefined,
-      () => ({ reachable: false, baseUrl: 'http://127.0.0.1:11434', models: [] })
+      () => ({ reachable: false, baseUrl: 'https://ollama.com', models: [] })
     ),
 
   getContacts: () =>
