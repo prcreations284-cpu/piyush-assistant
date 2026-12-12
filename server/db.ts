@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type {
@@ -17,11 +18,23 @@ import type {
   WeeklyPromotionSettings,
 } from './types.ts';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+function resolveWritableDataDir(): string {
+  const localDir = path.resolve(process.cwd(), 'data');
+  try {
+    fs.mkdirSync(localDir, { recursive: true });
+    fs.accessSync(localDir, fs.constants.W_OK);
+    return localDir;
+  } catch {
+    const tmpDir = path.resolve(os.tmpdir(), 'personal-ai-data');
+    fs.mkdirSync(tmpDir, { recursive: true });
+    return tmpDir;
+  }
+}
+
+const DATA_DIR = resolveWritableDataDir();
 const UPLOAD_DIR = path.resolve(DATA_DIR, 'uploads');
 const DB_PATH = path.resolve(DATA_DIR, 'personal_ai.db');
 
-fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
 export const db = new DatabaseSync(DB_PATH);

@@ -13,10 +13,29 @@ import type {
   VoiceClip,
   WeeklyPromotionSettings,
 } from '../types';
+import { buildStaticDashboard, loadStaticStore, saveStaticStore } from './staticFallback';
 
-async function request<T>(url: string, options?: RequestInit): Promise<T> {
+let staticPreviewMode = false;
+
+export function isStaticPreviewMode(): boolean {
+  return staticPreviewMode;
+}
+
+async function request<T>(url: string, options?: RequestInit, fallback?: () => T): Promise<T> {
+  if (staticPreviewMode && fallback) {
+    return fallback();
+  }
   const res = await fetch(url, options);
-  const data = await res.json().catch(() => ({}));
+  const contentType = res.headers.get('content-type') || '';
+  const isJson = contentType.includes('application/json');
+
+  // If the deployment serves static dist/ only (no Express /api backend), switch cleanly to static preview fallback
+  if (res.status === 404 && !isJson && fallback) {
+    staticPreviewMode = true;
+    return fallback();
+  }
+
+  const data = isJson ? await res.json().catch(() => ({})) : {};
   if (!res.ok) {
     throw new Error((data as { error?: string }).error || `Request failed (${res.status})`);
   }
@@ -24,40 +43,97 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  getDashboard: () => request<DashboardPayload>('/api/dashboard'),
+  getDashboard: () =>
+    request<DashboardPayload>('/api/dashboard', undefined, () => buildStaticDashboard()),
 
   updateAutomation: (patch: Partial<AutomationConfig>) =>
-    request<AutomationConfig>('/api/automation', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(patch),
-    }),
+    request<AutomationConfig>(
+      '/api/automation',
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      },
+      () => {
+        const s = loadStaticStore();
+        s.automation = { ...s.automation, ...patch, updatedAt: new Date().toISOString() };
+        saveStaticStore(s);
+        return s.automation;
+      }
+    ),
 
   stopAutomation: () =>
-    request<AutomationConfig>('/api/automation/stop', { method: 'POST' }),
+    request<AutomationConfig>('/api/automation/stop', { method: 'POST' }, () => {
+      const s = loadStaticStore();
+      s.automation = {
+        ...s.automation,
+        emergencyStopped: true,
+        operatingMode: 'manual',
+        updatedAt: new Date().toISOString(),
+      };
+      saveStaticStore(s);
+      return s.automation;
+    }),
 
   resumeAutomation: (operatingMode: 'assisted' | 'autonomous') =>
-    request<AutomationConfig>('/api/automation/resume', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ operatingMode }),
-    }),
+    request<AutomationConfig>(
+      '/api/automation/resume',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ operatingMode }),
+      },
+      () => {
+        const s = loadStaticStore();
+        s.automation = {
+          ...s.automation,
+          emergencyStopped: false,
+          operatingMode,
+          updatedAt: new Date().toISOString(),
+        };
+        saveStaticStore(s);
+        return s.automation;
+      }
+    ),
 
-  getPersonality: () => request<PersonalityConfig>('/api/personality'),
+  getPersonality: () =>
+    request<PersonalityConfig>('/api/personality', undefined, () => loadStaticStore().personality),
   updatePersonality: (patch: Partial<PersonalityConfig>) =>
-    request<PersonalityConfig>('/api/personality', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(patch),
-    }),
+    request<PersonalityConfig>(
+      '/api/personality',
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      },
+      () => {
+        const s = loadStaticStore();
+        s.personality = { ...s.personality, ...patch, updatedAt: new Date().toISOString() };
+        saveStaticStore(s);
+        return s.personality;
+      }
+    ),
 
-  getTelegramStatus: () => request<TelegramAccountStatus>('/api/telegram/status'),
+  getTelegramStatus: () =>
+    request<TelegramAccountStatus>(
+      '/api/telegram/status',
+      undefined,
+      () => buildStaticDashboard().telegram
+    ),
   startTelegramAuth: (apiId: string, apiHash: string, phoneNumber: string) =>
-    request<TelegramAccountStatus>('/api/telegram/auth/start', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ apiId, apiHash, phoneNumber }),
-    }),
+    request<TelegramAccountStatus>(
+      '/api/telegram/auth/start',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ apiId, apiHash, phoneNumber }),
+      },
+      () => {
+        throw new Error(
+          'Live Telegram MTProto authentication requires the Node.js server (npm start). Static-only previews cannot open MTProto sockets.'
+        );
+      }
+    ),
   verifyTelegramCode: (code: string) =>
     request<TelegramAccountStatus>('/api/telegram/auth/verify-code', {
       method: 'POST',
@@ -77,7 +153,8 @@ export const api = {
       body: JSON.stringify({ revokeSession }),
     }),
 
-  getTraining: () => request<TrainingExample[]>('/api/training'),
+  getTraining: () =>
+    request<TrainingExample[]>('/api/training', undefined, () => loadStaticStore().training),
   addTraining: (payload: {
     exampleType: TrainingExample['exampleType'];
     inputText: string;
@@ -86,114 +163,375 @@ export const api = {
     scope: TrainingExample['scope'];
     scopeTarget: string;
   }) =>
-    request<TrainingExample[]>('/api/training', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    }),
+    request<TrainingExample[]>(
+      '/api/training',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+      () => {
+        const s = loadStaticStore();
+        s.training.unshift({
+          id: `tr-${Date.now()}`,
+          exampleType: payload.exampleType,
+          inputText: payload.inputText,
+          originalAiReply: payload.originalAiReply || null,
+          preferredReply: payload.preferredReply,
+          scope: payload.scope,
+          scopeTarget: payload.scopeTarget,
+          approved: true,
+          createdAt: new Date().toISOString(),
+        });
+        saveStaticStore(s);
+        return s.training;
+      }
+    ),
   deleteTraining: (id: string) =>
-    request<TrainingExample[]>(`/api/training/${id}`, { method: 'DELETE' }),
+    request<TrainingExample[]>(`/api/training/${id}`, { method: 'DELETE' }, () => {
+      const s = loadStaticStore();
+      s.training = s.training.filter((t) => t.id !== id);
+      saveStaticStore(s);
+      return s.training;
+    }),
   analyzeTraining: (formData: FormData) =>
     request<{
       extractedText: string;
       styleSummary: string;
       suggestedPairs: Array<{ inputText: string; preferredReply: string }>;
-    }>('/api/training/analyze', { method: 'POST', body: formData }),
+    }>('/api/training/analyze', { method: 'POST', body: formData }, () => {
+      throw new Error(
+        'Server-side Gemini AI analysis requires the Node.js backend running (npm start).'
+      );
+    }),
 
-  getContacts: () => request<ContactRecord[]>('/api/contacts'),
+  getContacts: () =>
+    request<ContactRecord[]>('/api/contacts', undefined, () => loadStaticStore().contacts),
   createContact: (payload: Partial<ContactRecord>) =>
-    request<ContactRecord[]>('/api/contacts', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    }),
+    request<ContactRecord[]>(
+      '/api/contacts',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+      () => {
+        const s = loadStaticStore();
+        s.contacts.unshift({
+          id: `c-${Date.now()}`,
+          telegramUserId: `tg_${Math.floor(1000000 + Math.random() * 8999999)}`,
+          displayName: payload.displayName || 'Contact',
+          username: payload.username || '',
+          phone: payload.phone || '',
+          relationshipCategory: payload.relationshipCategory || 'New Contact',
+          languageOverride: payload.languageOverride || 'inherit',
+          automationAllowed: true,
+          manualTakeover: false,
+          customRuleAction: 'auto',
+          replyDelaySeconds: 8,
+          promotionalOptIn: true,
+          lastPromotedAt: null,
+          notes: payload.notes || '',
+          lastMessageAt: new Date().toISOString(),
+        });
+        saveStaticStore(s);
+        return s.contacts;
+      }
+    ),
   updateContact: (id: string, patch: Partial<ContactRecord>) =>
-    request<ContactRecord>(`/api/contacts/${id}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(patch),
-    }),
+    request<ContactRecord>(
+      `/api/contacts/${id}`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      },
+      () => {
+        const s = loadStaticStore();
+        s.contacts = s.contacts.map((c) => (c.id === id ? { ...c, ...patch } : c));
+        saveStaticStore(s);
+        return s.contacts.find((c) => c.id === id)!;
+      }
+    ),
 
-  getMemories: (contactId: string) => request<MemoryItem[]>(`/api/contacts/${contactId}/memories`),
+  getMemories: (contactId: string) =>
+    request<MemoryItem[]>(
+      `/api/contacts/${contactId}/memories`,
+      undefined,
+      () => loadStaticStore().memories.filter((m) => m.contactId === contactId)
+    ),
   addMemory: (contactId: string, memoryType: MemoryItem['memoryType'], content: string) =>
-    request<MemoryItem[]>(`/api/contacts/${contactId}/memories`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ memoryType, content }),
-    }),
+    request<MemoryItem[]>(
+      `/api/contacts/${contactId}/memories`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ memoryType, content }),
+      },
+      () => {
+        const s = loadStaticStore();
+        const now = new Date().toISOString();
+        s.memories.unshift({
+          id: `m-${Date.now()}`,
+          contactId,
+          memoryType,
+          content,
+          source: 'admin',
+          createdAt: now,
+          updatedAt: now,
+        });
+        saveStaticStore(s);
+        return s.memories.filter((m) => m.contactId === contactId);
+      }
+    ),
   updateMemory: (id: string, memoryType: MemoryItem['memoryType'], content: string) =>
-    request<{ ok: boolean }>(`/api/memories/${id}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ memoryType, content }),
-    }),
+    request<{ ok: boolean }>(
+      `/api/memories/${id}`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ memoryType, content }),
+      },
+      () => {
+        const s = loadStaticStore();
+        s.memories = s.memories.map((m) =>
+          m.id === id ? { ...m, memoryType, content, updatedAt: new Date().toISOString() } : m
+        );
+        saveStaticStore(s);
+        return { ok: true };
+      }
+    ),
   deleteMemory: (id: string) =>
-    request<{ ok: boolean }>(`/api/memories/${id}`, { method: 'DELETE' }),
-
-  getVoices: () => request<VoiceClip[]>('/api/voices'),
-  uploadVoice: (formData: FormData) =>
-    request<VoiceClip[]>('/api/voices', { method: 'POST', body: formData }),
-  deleteVoice: (id: string) => request<VoiceClip[]>(`/api/voices/${id}`, { method: 'DELETE' }),
-
-  getLinks: () => request<LinkResource[]>('/api/links'),
-  addLink: (payload: Partial<LinkResource>) =>
-    request<LinkResource[]>('/api/links', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+    request<{ ok: boolean }>(`/api/memories/${id}`, { method: 'DELETE' }, () => {
+      const s = loadStaticStore();
+      s.memories = s.memories.filter((m) => m.id !== id);
+      saveStaticStore(s);
+      return { ok: true };
     }),
-  deleteLink: (id: string) => request<LinkResource[]>(`/api/links/${id}`, { method: 'DELETE' }),
+
+  getVoices: () =>
+    request<VoiceClip[]>('/api/voices', undefined, () => loadStaticStore().voices),
+  uploadVoice: (formData: FormData) =>
+    request<VoiceClip[]>('/api/voices', { method: 'POST', body: formData }, () => {
+      const s = loadStaticStore();
+      s.voices.unshift({
+        id: `v-${Date.now()}`,
+        label: String(formData.get('label') || 'Clip'),
+        category: (formData.get('category') as VoiceClip['category']) || 'General responses',
+        situationalTags: String(formData.get('situationalTags') || ''),
+        transcript: String(formData.get('transcript') || ''),
+        genderMatch: (formData.get('genderMatch') as VoiceClip['genderMatch']) || 'any',
+        language: (formData.get('language') as VoiceClip['language']) || 'hinglish',
+        fileUrl: '',
+        durationSeconds: 5,
+        createdAt: new Date().toISOString(),
+      });
+      saveStaticStore(s);
+      return s.voices;
+    }),
+  deleteVoice: (id: string) =>
+    request<VoiceClip[]>(`/api/voices/${id}`, { method: 'DELETE' }, () => {
+      const s = loadStaticStore();
+      s.voices = s.voices.filter((v) => v.id !== id);
+      saveStaticStore(s);
+      return s.voices;
+    }),
+
+  getLinks: () =>
+    request<LinkResource[]>('/api/links', undefined, () => loadStaticStore().links),
+  addLink: (payload: Partial<LinkResource>) =>
+    request<LinkResource[]>(
+      '/api/links',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+      () => {
+        const s = loadStaticStore();
+        s.links.unshift({
+          id: `l-${Date.now()}`,
+          title: payload.title || 'Link',
+          category: payload.category || 'Website',
+          url: payload.url || '',
+          description: payload.description || '',
+          triggerKeywords: payload.triggerKeywords || '',
+          approved: true,
+          createdAt: new Date().toISOString(),
+        });
+        saveStaticStore(s);
+        return s.links;
+      }
+    ),
+  deleteLink: (id: string) =>
+    request<LinkResource[]>(`/api/links/${id}`, { method: 'DELETE' }, () => {
+      const s = loadStaticStore();
+      s.links = s.links.filter((l) => l.id !== id);
+      saveStaticStore(s);
+      return s.links;
+    }),
 
   getProductsData: () =>
     request<{
       products: ProductItem[];
       settings: WeeklyPromotionSettings;
       history: PromotionHistoryItem[];
-    }>('/api/products'),
+    }>('/api/products', undefined, () => {
+      const s = loadStaticStore();
+      return {
+        products: s.products,
+        settings: s.promotionSettings,
+        history: s.promotionHistory,
+      };
+    }),
   addProduct: (payload: Partial<ProductItem>) =>
-    request<ProductItem[]>('/api/products', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    }),
+    request<ProductItem[]>(
+      '/api/products',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+      () => {
+        const s = loadStaticStore();
+        s.products.unshift({
+          id: `p-${Date.now()}`,
+          name: payload.name || 'Product',
+          imageUrl: payload.imageUrl || '',
+          description: payload.description || '',
+          price: payload.price || '',
+          website: payload.website || '',
+          purchaseLink: payload.purchaseLink || '',
+          features: payload.features || '',
+          benefits: payload.benefits || '',
+          targetAudience: payload.targetAudience || '',
+          promotionalOffer: payload.promotionalOffer || '',
+          faqs: payload.faqs || '',
+          active: true,
+          createdAt: new Date().toISOString(),
+        });
+        saveStaticStore(s);
+        return s.products;
+      }
+    ),
   updateProduct: (id: string, payload: Partial<ProductItem>) =>
-    request<ProductItem[]>(`/api/products/${id}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    }),
+    request<ProductItem[]>(
+      `/api/products/${id}`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+      () => {
+        const s = loadStaticStore();
+        s.products = s.products.map((p) => (p.id === id ? { ...p, ...payload } : p));
+        saveStaticStore(s);
+        return s.products;
+      }
+    ),
   deleteProduct: (id: string) =>
-    request<ProductItem[]>(`/api/products/${id}`, { method: 'DELETE' }),
-  updatePromotionSettings: (payload: Partial<WeeklyPromotionSettings>) =>
-    request<WeeklyPromotionSettings>('/api/promotions/settings', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+    request<ProductItem[]>(`/api/products/${id}`, { method: 'DELETE' }, () => {
+      const s = loadStaticStore();
+      s.products = s.products.filter((p) => p.id !== id);
+      saveStaticStore(s);
+      return s.products;
     }),
+  updatePromotionSettings: (payload: Partial<WeeklyPromotionSettings>) =>
+    request<WeeklyPromotionSettings>(
+      '/api/promotions/settings',
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+      () => {
+        const s = loadStaticStore();
+        s.promotionSettings = {
+          ...s.promotionSettings,
+          ...payload,
+          updatedAt: new Date().toISOString(),
+        };
+        saveStaticStore(s);
+        return s.promotionSettings;
+      }
+    ),
 
   getConversation: (contactId: string) =>
     request<{ contact: ContactRecord; messages: MessageRecord[]; memories: MemoryItem[] }>(
-      `/api/conversations/${contactId}`
+      `/api/conversations/${contactId}`,
+      undefined,
+      () => {
+        const s = loadStaticStore();
+        const contact = s.contacts.find((c) => c.id === contactId) || s.contacts[0];
+        return {
+          contact,
+          messages: s.messages.filter((m) => m.contactId === contact.id),
+          memories: s.memories.filter((m) => m.contactId === contact.id),
+        };
+      }
     ),
   sendManualReply: (contactId: string, content: string) =>
-    request<MessageRecord[]>(`/api/conversations/${contactId}/manual-reply`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ content }),
-    }),
+    request<MessageRecord[]>(
+      `/api/conversations/${contactId}/manual-reply`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content }),
+      },
+      () => {
+        const s = loadStaticStore();
+        s.messages.push({
+          id: `msg-${Date.now()}`,
+          contactId,
+          sender: 'owner',
+          content,
+          messageType: 'text',
+          mediaUrl: null,
+          replyToMessageId: null,
+          status: 'sent',
+          decisionAction: 'transfer_manual',
+          decisionReason: 'Sent manually by account owner.',
+          detectedLanguage: null,
+          matchedVoiceId: null,
+          matchedLinkId: null,
+          matchedProductId: null,
+          createdAt: new Date().toISOString(),
+        });
+        saveStaticStore(s);
+        return s.messages.filter((m) => m.contactId === contactId);
+      }
+    ),
   approveMessage: (
     messageId: string,
     editedContent: string,
     saveAsTraining: boolean,
     scope: 'contact' | 'category' | 'global'
   ) =>
-    request<{ ok: boolean }>(`/api/messages/${messageId}/approve`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ editedContent, saveAsTraining, scope }),
-    }),
+    request<{ ok: boolean }>(
+      `/api/messages/${messageId}/approve`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ editedContent, saveAsTraining, scope }),
+      },
+      () => {
+        const s = loadStaticStore();
+        s.messages = s.messages.map((m) =>
+          m.id === messageId ? { ...m, content: editedContent, status: 'sent' } : m
+        );
+        saveStaticStore(s);
+        return { ok: true };
+      }
+    ),
   rejectMessage: (messageId: string) =>
-    request<{ ok: boolean }>(`/api/messages/${messageId}/reject`, { method: 'POST' }),
+    request<{ ok: boolean }>(`/api/messages/${messageId}/reject`, { method: 'POST' }, () => {
+      const s = loadStaticStore();
+      s.messages = s.messages.map((m) =>
+        m.id === messageId ? { ...m, status: 'blocked' } : m
+      );
+      saveStaticStore(s);
+      return { ok: true };
+    }),
   simulateIncoming: (contactId: string, incomingText: string) =>
     request<{
       incomingMessage: MessageRecord;
@@ -213,9 +551,17 @@ export const api = {
         matchedLink: LinkResource | null;
         matchedProduct: ProductItem | null;
       };
-    }>(`/api/conversations/${contactId}/simulate`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ incomingText }),
-    }),
+    }>(
+      `/api/conversations/${contactId}/simulate`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ incomingText }),
+      },
+      () => {
+        throw new Error(
+          'Live Gemini AI evaluation requires the Node.js backend running (npm start).'
+        );
+      }
+    ),
 };

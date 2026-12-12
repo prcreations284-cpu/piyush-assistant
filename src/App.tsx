@@ -1,5 +1,5 @@
 import React from 'react';
-import { api } from './api/client';
+import { api, isStaticPreviewMode } from './api/client';
 import { ContactsMemoryView } from './components/ContactsMemoryView';
 import { ConversationMonitorView } from './components/ConversationMonitorView';
 import { OverviewDashboard } from './components/OverviewDashboard';
@@ -103,7 +103,12 @@ export default function App() {
         />
 
         <main className="flex-1 overflow-y-auto p-4 sm:p-6">
-          <div className="mx-auto max-w-7xl">
+          <div className="mx-auto max-w-7xl space-y-6">
+            {isStaticPreviewMode() && (
+              <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
+                Static frontend preview detected (backend server not running at <span className="font-mono">/api</span>). Dashboard settings are persisted locally in your browser; live Telegram MTProto and server-side Gemini AI require running the Node.js server (<span className="font-mono">npm start</span>).
+              </div>
+            )}
             {section === 'overview' && (
               <OverviewDashboard
                 data={dashboard}

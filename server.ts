@@ -34,7 +34,7 @@ import type { DecisionEvaluationResult, MessageRecord } from './server/types.ts'
 initDatabase();
 
 const app = express();
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
 app.use(express.json({ limit: '8mb' }));
 
@@ -872,6 +872,14 @@ app.post('/api/conversations/:contactId/simulate', async (req, res) => {
   } catch (err) {
     res.status(400).json({ error: (err as Error).message });
   }
+});
+
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true, mode: process.env.NODE_ENV || 'development' });
+});
+
+app.use('/api', (_req, res) => {
+  res.status(404).json({ error: 'API endpoint not found.' });
 });
 
 // Vite / Static Serving Setup
