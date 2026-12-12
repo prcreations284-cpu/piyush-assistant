@@ -49,7 +49,8 @@ const baseAutomation: AutomationConfig = {
   honestAiDisclosure: true,
   sensitiveTopicPause: true,
   maxRepliesPerHour: 30,
-  activeAiModel: 'gemini-4-hydrogen',
+  activeAiModel: 'llama3.1:8b',
+  ollamaBaseUrl: 'http://127.0.0.1:11434',
   updatedAt: '2026-12-01T00:00:00.000Z',
 };
 

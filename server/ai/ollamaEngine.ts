@@ -1,4 +1,3 @@
-import { GoogleGenAI, Type } from '@google/genai';
 import { buildGenderGrammarDirective } from '../engine/decisionEngine.ts';
 import type { PreEvaluationPlan } from '../engine/decisionEngine.ts';
 import type {
@@ -9,21 +8,101 @@ import type {
   PersonalityConfig,
 } from '../types.ts';
 
-function getGeminiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+function resolveOllamaBaseUrl(overrideUrl?: string): string {
+  const raw = (overrideUrl || process.env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434').trim();
+  return raw.replace(/\/+$/, '');
+}
+
+function buildOllamaHeaders(): Record<string, string> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  const apiKey = process.env.OLLAMA_API_KEY;
+  if (apiKey && apiKey !== 'MY_OLLAMA_API_KEY') {
+    headers.Authorization = `Bearer ${apiKey}`;
+  }
+  return headers;
+}
+
+export async function listOllamaModels(baseUrlOverride?: string): Promise<{
+  reachable: boolean;
+  baseUrl: string;
+  models: string[];
+  error?: string;
+}> {
+  const baseUrl = resolveOllamaBaseUrl(baseUrlOverride);
+  try {
+    const res = await fetch(`${baseUrl}/api/tags`, {
+      method: 'GET',
+      headers: buildOllamaHeaders(),
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!res.ok) {
+      return {
+        reachable: false,
+        baseUrl,
+        models: [],
+        error: `Ollama returned HTTP ${res.status}`,
+      };
+    }
+    const data = (await res.json()) as { models?: Array<{ name: string }> };
+    return {
+      reachable: true,
+      baseUrl,
+      models: (data.models || []).map((m) => m.name).filter(Boolean),
+    };
+  } catch (err) {
+    return {
+      reachable: false,
+      baseUrl,
+      models: [],
+      error: (err as Error).message,
+    };
+  }
+}
+
+async function callOllamaChat(params: {
+  baseUrl: string;
+  model: string;
+  messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string; images?: string[] }>;
+  jsonMode?: boolean;
+}): Promise<string> {
+  let res: Response;
+  try {
+    res = await fetch(`${params.baseUrl}/api/chat`, {
+      method: 'POST',
+      headers: buildOllamaHeaders(),
+      body: JSON.stringify({
+        model: params.model,
+        messages: params.messages,
+        stream: false,
+        ...(params.jsonMode ? { format: 'json' } : {}),
+      }),
+      signal: AbortSignal.timeout(60000),
+    });
+  } catch (err) {
     throw new Error(
-      'GEMINI_API_KEY is not configured. Please add your Gemini API key in Settings > Secrets.'
+      `Could not connect to Ollama API at ${params.baseUrl} (${(err as Error).message}). Ensure Ollama is running (ollama serve) or update the Ollama Base URL.`
     );
   }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
+
+  const bodyText = await res.text();
+  if (!res.ok) {
+    let parsedErr = bodyText;
+    try {
+      const parsed = JSON.parse(bodyText) as { error?: string };
+      if (parsed.error) parsedErr = parsed.error;
+    } catch {
+      // keep raw text
+    }
+    throw new Error(`Ollama API error (${res.status}): ${parsedErr}`);
+  }
+
+  const data = JSON.parse(bodyText) as {
+    message?: { content?: string };
+    response?: string;
+  };
+  return (data.message?.content ?? data.response ?? '').trim();
 }
 
 export interface GenerateReplyContext {
@@ -39,7 +118,6 @@ export interface GenerateReplyContext {
 export async function generatePersonalAiReply(
   ctx: GenerateReplyContext
 ): Promise<{ replyText: string; extractedMemory: string | null }> {
-  const ai = getGeminiClient();
   const { contact, personality, automation, memories, recentMessages, plan, incomingText } = ctx;
 
   const genderDirective = buildGenderGrammarDirective(personality.gender, plan.detectedLanguage);
@@ -139,6 +217,13 @@ ${trainingBlock}
 APPROVED RESOURCES:
 ${approvedLinkBlock}
 ${approvedProductBlock}
+
+OUTPUT FORMAT (STRICT JSON ONLY):
+Return a JSON object with exactly two keys:
+{
+  "replyText": "string",
+  "extractedMemory": "string or empty string"
+}
 `.trim();
 
   const prompt = `
@@ -150,38 +235,28 @@ NEW INCOMING TELEGRAM MESSAGE:
 
 Detected Intent: ${plan.intent} | Emotional Context: ${plan.emotionalContext} | Language: ${plan.detectedLanguage}
 
-Generate the exact reply text to send (or present for approval), and optionally extract ONE concise new factual memory worth remembering about ${contact.displayName} (or null if none).
+Generate the exact replyText to send (or present for approval), and optionally extract ONE concise new factual memory worth remembering about ${contact.displayName} in extractedMemory (or empty string if none). Return JSON only.
 `.trim();
 
-  const modelName = automation.activeAiModel || 'gemini-4-hydrogen';
+  const baseUrl = resolveOllamaBaseUrl(automation.ollamaBaseUrl);
+  const modelName = automation.activeAiModel || 'llama3.1:8b';
 
-  const response = await ai.models.generateContent({
+  const rawText = await callOllamaChat({
+    baseUrl,
     model: modelName,
-    contents: prompt,
-    config: {
-      systemInstruction,
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          replyText: {
-            type: Type.STRING,
-            description: 'The natural reply message adhering strictly to persona, gender grammar, language, and guardrails.',
-          },
-          extractedMemory: {
-            type: Type.STRING,
-            description: 'A single concise factual memory shared by the contact (hobby, preference, product interest, or pending question), or empty string if none.',
-          },
-        },
-        required: ['replyText', 'extractedMemory'],
-      },
-    },
+    messages: [
+      { role: 'system', content: systemInstruction },
+      { role: 'user', content: prompt },
+    ],
+    jsonMode: true,
   });
 
-  const parsed = JSON.parse((response.text ?? '{}').trim()) as {
-    replyText?: string;
-    extractedMemory?: string;
-  };
+  let parsed: { replyText?: string; extractedMemory?: string } = {};
+  try {
+    parsed = JSON.parse(rawText) as { replyText?: string; extractedMemory?: string };
+  } catch {
+    parsed = { replyText: rawText, extractedMemory: '' };
+  }
 
   return {
     replyText: (parsed.replyText ?? '').trim(),
@@ -195,57 +270,42 @@ Generate the exact reply text to send (or present for approval), and optionally 
 export async function analyzeTrainingMaterial(params: {
   rawText: string;
   imageBase64?: string;
-  imageMimeType?: string;
   modelName?: string;
+  baseUrl?: string;
 }): Promise<{
   extractedText: string;
   styleSummary: string;
   suggestedPairs: Array<{ inputText: string; preferredReply: string }>;
 }> {
-  const ai = getGeminiClient();
-  const parts: Array<Record<string, unknown>> = [];
+  const baseUrl = resolveOllamaBaseUrl(params.baseUrl);
+  const model = params.modelName || 'llama3.1:8b';
 
-  if (params.imageBase64 && params.imageMimeType) {
-    parts.push({
-      inlineData: {
-        mimeType: params.imageMimeType,
-        data: params.imageBase64,
+  const prompt = `Analyze this personal communication sample / Telegram export / screenshot. Extract any visible text, summarize the speaker's vocabulary, sentence structure, language mix (Hindi/English/Hinglish), humour, and tone, and propose up to 3 clean Input -> Preferred Reply training pairs.
+
+Return valid JSON only with this shape:
+{
+  "extractedText": "string",
+  "styleSummary": "string",
+  "suggestedPairs": [{ "inputText": "string", "preferredReply": "string" }]
+}
+
+Provided Text:
+${params.rawText || '(Extract from attached screenshot)'}`;
+
+  const rawText = await callOllamaChat({
+    baseUrl,
+    model,
+    messages: [
+      {
+        role: 'user',
+        content: prompt,
+        ...(params.imageBase64 ? { images: [params.imageBase64] } : {}),
       },
-    });
-  }
-
-  parts.push({
-    text: `Analyze this personal communication sample / Telegram export / screenshot. Extract any visible text, summarize the speaker's vocabulary, sentence structure, language mix (Hindi/English/Hinglish), humour, and tone, and propose up to 3 clean Input -> Preferred Reply training pairs.\n\nProvided Text:\n${params.rawText || '(Extract from attached screenshot)'}`,
+    ],
+    jsonMode: true,
   });
 
-  const response = await ai.models.generateContent({
-    model: params.modelName || 'gemini-4-hydrogen',
-    contents: { parts },
-    config: {
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          extractedText: { type: Type.STRING },
-          styleSummary: { type: Type.STRING },
-          suggestedPairs: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                inputText: { type: Type.STRING },
-                preferredReply: { type: Type.STRING },
-              },
-              required: ['inputText', 'preferredReply'],
-            },
-          },
-        },
-        required: ['extractedText', 'styleSummary', 'suggestedPairs'],
-      },
-    },
-  });
-
-  const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+  const parsed = JSON.parse(rawText || '{}') as {
     extractedText?: string;
     styleSummary?: string;
     suggestedPairs?: Array<{ inputText: string; preferredReply: string }>;

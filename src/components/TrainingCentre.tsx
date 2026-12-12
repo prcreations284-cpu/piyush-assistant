@@ -248,7 +248,7 @@ export const TrainingCentre: React.FC<TrainingCentreProps> = ({ contacts }) => {
               Analyze Conversation Exports or Screenshots
             </h2>
             <p className="mt-1 text-xs text-slate-500">
-              Paste Telegram chat exports or upload a screenshot image to extract text and analyze your communication patterns with Gemini AI.
+              Paste Telegram chat exports or upload a screenshot image to extract text and analyze your communication patterns with Ollama AI.
             </p>
           </div>
 
@@ -288,7 +288,7 @@ export const TrainingCentre: React.FC<TrainingCentreProps> = ({ contacts }) => {
               className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50"
             >
               {screenshotFile ? <FileUp className="h-3.5 w-3.5" /> : <Sparkles className="h-3.5 w-3.5" />}
-              <span>{analyzing ? 'Analyzing with Gemini...' : 'Extract & Analyze Style'}</span>
+              <span>{analyzing ? 'Analyzing with Ollama...' : 'Extract & Analyze Style'}</span>
             </button>
           </form>
 

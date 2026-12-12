@@ -291,7 +291,7 @@ export const VoiceAndLinksView: React.FC = () => {
             Smart Approved Link Library ({links.length})
           </h2>
           <p className="mt-1 text-xs text-slate-500">
-            Only pre-approved URLs stored here can be shared contextually by Gemini AI. Unapproved or invented links are strictly blocked.
+            Only pre-approved URLs stored here can be shared contextually by Ollama AI. Unapproved or invented links are strictly blocked.
           </p>
         </div>
 

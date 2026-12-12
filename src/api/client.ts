@@ -201,9 +201,15 @@ export const api = {
       suggestedPairs: Array<{ inputText: string; preferredReply: string }>;
     }>('/api/training/analyze', { method: 'POST', body: formData }, () => {
       throw new Error(
-        'Server-side Gemini AI analysis requires the Node.js backend running (npm start).'
+        'Server-side Ollama AI analysis requires the Node.js backend running (npm start).'
       );
     }),
+  getOllamaModels: () =>
+    request<{ reachable: boolean; baseUrl: string; models: string[]; error?: string }>(
+      '/api/ollama/models',
+      undefined,
+      () => ({ reachable: false, baseUrl: 'http://127.0.0.1:11434', models: [] })
+    ),
 
   getContacts: () =>
     request<ContactRecord[]>('/api/contacts', undefined, () => loadStaticStore().contacts),
@@ -560,7 +566,7 @@ export const api = {
       },
       () => {
         throw new Error(
-          'Live Gemini AI evaluation requires the Node.js backend running (npm start).'
+          'Live Ollama AI evaluation requires the Node.js backend running (npm start).'
         );
       }
     ),

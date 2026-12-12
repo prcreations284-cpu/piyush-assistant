@@ -70,7 +70,8 @@ function createInitialStore(): StaticStore {
       honestAiDisclosure: true,
       sensitiveTopicPause: true,
       maxRepliesPerHour: 30,
-      activeAiModel: 'gemini-4-hydrogen',
+      activeAiModel: 'llama3.1:8b',
+      ollamaBaseUrl: 'http://127.0.0.1:11434',
       updatedAt: now,
     },
     contacts: [
@@ -345,7 +346,7 @@ function createInitialStore(): StaticStore {
         id: 'log-1',
         category: 'telegram',
         level: 'info',
-        message: 'Static preview mode active — start the Node.js server (npm start) for live MTProto & Gemini AI.',
+        message: 'Static preview mode active — start the Node.js server (npm start) for live MTProto & Ollama AI.',
         contactId: null,
         createdAt: now,
       },

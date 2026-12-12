@@ -5,7 +5,7 @@ import path from 'node:path';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import multer from 'multer';
 import { createServer as createViteServer } from 'vite';
-import { analyzeTrainingMaterial, generatePersonalAiReply } from './server/ai/geminiEngine.ts';
+import { analyzeTrainingMaterial, generatePersonalAiReply, listOllamaModels } from './server/ai/ollamaEngine.ts';
 import {
   db,
   getAutomationConfig,
@@ -251,7 +251,7 @@ async function processIncomingMessagePipeline(params: {
       );
     } catch (err) {
       aiError = (err as Error).message;
-      logActivity('ai_decision', 'alert', `Gemini AI evaluation failed: ${aiError}`, contact.id);
+      logActivity('ai_decision', 'alert', `Ollama AI evaluation failed: ${aiError}`, contact.id);
     }
   } else {
     logActivity('ai_decision', 'info', `Decision Engine: ${plan.action} for ${contact.displayName} — ${plan.reason}`, contact.id);
@@ -506,13 +506,19 @@ app.post('/api/training/analyze', upload.single('screenshot'), async (req, res) 
     const analysis = await analyzeTrainingMaterial({
       rawText,
       imageBase64,
-      imageMimeType,
       modelName: automation.activeAiModel,
+      baseUrl: automation.ollamaBaseUrl,
     });
     res.json(analysis);
   } catch (err) {
     res.status(502).json({ error: (err as Error).message });
   }
+});
+
+app.get('/api/ollama/models', async (_req, res) => {
+  const automation = getAutomationConfig();
+  const status = await listOllamaModels(automation.ollamaBaseUrl);
+  res.json(status);
 });
 
 // Contacts & Isolated Memories

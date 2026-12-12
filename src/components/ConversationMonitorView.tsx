@@ -50,10 +50,24 @@ export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = (
 
   const [autoForm, setAutoForm] = React.useState<AutomationConfig>(automation);
   const [showRules, setShowRules] = React.useState(false);
+  const [ollamaDiscovery, setOllamaDiscovery] = React.useState<{
+    reachable: boolean;
+    baseUrl: string;
+    models: string[];
+    error?: string;
+  } | null>(null);
 
   React.useEffect(() => {
     setAutoForm(automation);
   }, [automation]);
+
+  React.useEffect(() => {
+    if (!showRules) return;
+    api
+      .getOllamaModels()
+      .then((res) => setOllamaDiscovery(res))
+      .catch(() => {});
+  }, [showRules, automation.ollamaBaseUrl]);
 
   const activeContact = contacts.find((c) => c.id === selectedContactId) || contacts[0] || null;
 
@@ -174,23 +188,61 @@ export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = (
           onSubmit={handleSaveAutomationRules}
           className="rounded-xl border border-slate-200 bg-white p-6 space-y-4"
         >
-          <h2 className="text-sm font-semibold text-slate-900">
-            Automation Guardrails &amp; AI Model Configuration (Model-Agnostic Layer)
-          </h2>
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold text-slate-900">
+              Automation Guardrails &amp; Ollama AI Configuration (Model-Agnostic Layer)
+            </h2>
+            {ollamaDiscovery && (
+              <span className="text-xs text-slate-500">
+                {ollamaDiscovery.reachable
+                  ? `Ollama Connected · ${ollamaDiscovery.models.length} local model${ollamaDiscovery.models.length === 1 ? '' : 's'} detected`
+                  : `Ollama Offline (${ollamaDiscovery.baseUrl})`}
+              </span>
+            )}
+          </div>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
+            <div>
+              <label htmlFor="ollama-base-url" className="block text-xs font-medium text-slate-700">
+                Ollama Endpoint URL
+              </label>
+              <input
+                id="ollama-base-url"
+                type="url"
+                required
+                value={autoForm.ollamaBaseUrl}
+                onChange={(e) => setAutoForm({ ...autoForm, ollamaBaseUrl: e.target.value })}
+                placeholder="http://127.0.0.1:11434"
+                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-mono"
+              />
+            </div>
             <div>
               <label htmlFor="ai-model-select" className="block text-xs font-medium text-slate-700">
-                Gemini AI Model
+                Ollama Model
               </label>
-              <select
+              <input
                 id="ai-model-select"
+                type="text"
+                list="ollama-model-options"
+                required
                 value={autoForm.activeAiModel}
                 onChange={(e) => setAutoForm({ ...autoForm, activeAiModel: e.target.value })}
+                placeholder="llama3.1:8b"
                 className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-mono"
-              >
-                <option value="gemini-4-hydrogen">gemini-4-hydrogen (Balanced Default)</option>
-                <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Fast Lite)</option>
-              </select>
+              />
+              <datalist id="ollama-model-options">
+                {Array.from(
+                  new Set([
+                    ...(ollamaDiscovery?.models || []),
+                    'llama3.1:8b',
+                    'qwen2.5:7b',
+                    'gemma2:9b',
+                    'mistral:7b',
+                    'llama3.2-vision:11b',
+                  ])
+                ).map((modelName) => (
+                  <option key={modelName} value={modelName} />
+                ))}
+              </datalist>
             </div>
             <div>
               <label htmlFor="delay-sec" className="block text-xs font-medium text-slate-700">
@@ -476,7 +528,7 @@ export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = (
               <div className="border-t border-slate-100 pt-4 space-y-3">
                 <div className="flex items-center gap-2 text-xs font-semibold text-slate-800">
                   <Sparkles className="h-3.5 w-3.5 text-blue-600" />
-                  <span>Test Decision Engine &amp; Gemini Pipeline (Incoming Message Evaluator)</span>
+                  <span>Test Decision Engine &amp; Ollama Pipeline (Incoming Message Evaluator)</span>
                 </div>
                 <form onSubmit={handleSimulateIncoming} className="flex gap-2">
                   <label htmlFor="sim-incoming-input" className="sr-only">
@@ -502,7 +554,7 @@ export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = (
 
                 {simError && (
                   <div className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-800">
-                    Gemini Engine Error: {simError}
+                    Ollama Engine Error: {simError}
                   </div>
                 )}
 
