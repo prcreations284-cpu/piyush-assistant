@@ -1,0 +1,8 @@
+{
+  "name": "Personal AI — Telegram Communication Intelligence",
+  "description": "External personal AI communication intelligence dashboard powered by Gemini AI and Telegram MTProto client integration.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
