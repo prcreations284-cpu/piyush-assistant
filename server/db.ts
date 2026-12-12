@@ -19,16 +19,24 @@ import type {
 } from './types.ts';
 
 function resolveWritableDataDir(): string {
-  const localDir = path.resolve(process.cwd(), 'data');
-  try {
-    fs.mkdirSync(localDir, { recursive: true });
-    fs.accessSync(localDir, fs.constants.W_OK);
-    return localDir;
-  } catch {
-    const tmpDir = path.resolve(os.tmpdir(), 'personal-ai-data');
-    fs.mkdirSync(tmpDir, { recursive: true });
-    return tmpDir;
+  const candidates = [
+    process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : null,
+    path.resolve(process.cwd(), 'data'),
+  ].filter((p): p is string => Boolean(p));
+
+  for (const dir of candidates) {
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.accessSync(dir, fs.constants.W_OK);
+      return dir;
+    } catch {
+      // Try next writable candidate
+    }
   }
+
+  const tmpDir = path.resolve(os.tmpdir(), 'personal-ai-data');
+  fs.mkdirSync(tmpDir, { recursive: true });
+  return tmpDir;
 }
 
 const DATA_DIR = resolveWritableDataDir();

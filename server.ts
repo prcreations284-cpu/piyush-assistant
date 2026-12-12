@@ -4,7 +4,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import multer from 'multer';
-import { createServer as createViteServer } from 'vite';
 import { analyzeTrainingMaterial, generatePersonalAiReply, listOllamaModels } from './server/ai/ollamaEngine.ts';
 import {
   db,
@@ -34,6 +33,7 @@ import type { DecisionEvaluationResult, MessageRecord } from './server/types.ts'
 initDatabase();
 
 const app = express();
+app.set('trust proxy', 1);
 const PORT = Number(process.env.PORT) || 3000;
 
 app.use(express.json({ limit: '8mb' }));
@@ -890,22 +890,40 @@ app.use('/api', (_req, res) => {
 
 // Vite / Static Serving Setup
 async function startServer() {
-  if (process.env.NODE_ENV !== 'production') {
+  const distPath = path.resolve(process.cwd(), 'dist');
+  const distIndexPath = path.resolve(distPath, 'index.html');
+  const hasDistBuild = fs.existsSync(distIndexPath);
+  const isRender = process.env.RENDER === 'true' || Boolean(process.env.RENDER_EXTERNAL_URL);
+  const isStartScript = process.env.npm_lifecycle_event === 'start';
+  const useProductionAssets =
+    process.env.NODE_ENV === 'production' || ((isRender || isStartScript) && hasDistBuild);
+
+  if (!useProductionAssets) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);
-  } else {
-    const distPath = path.resolve(process.cwd(), 'dist');
+  } else if (hasDistBuild) {
     app.use(express.static(distPath));
     app.get('*', (_req, res) => {
-      res.sendFile(path.resolve(distPath, 'index.html'));
+      res.sendFile(distIndexPath);
+    });
+  } else {
+    app.get('*', (_req, res) => {
+      res
+        .status(503)
+        .send('Production bundle not found (dist/index.html missing). Run "npm run build" before starting.');
     });
   }
 
+  process.on('unhandledRejection', (reason) => {
+    console.error('Unhandled async rejection:', reason);
+  });
+
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Personal AI server running on http://localhost:${PORT}`);
+    console.log(`Personal AI server running on http://0.0.0.0:${PORT}`);
     mtprotoService.restoreSessionOnBoot().catch(() => {});
   });
 }
