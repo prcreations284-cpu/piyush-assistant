@@ -1,5 +1,5 @@
 import React from 'react';
-import { Check, Cpu, Hand, Send, Settings2, Sparkles, X } from 'lucide-react';
+import { Check, Clock, Cpu, Hand, Send, Settings2, Sparkles, X } from 'lucide-react';
 import { api } from '../api/client';
 import type {
   AutomationConfig,
@@ -19,6 +19,25 @@ interface ConversationMonitorViewProps {
   onRefreshAll: () => Promise<void>;
 }
 
+function getFlirtTierLabel(intensity: number): string {
+  if (intensity < 50) return 'Light Flirting';
+  if (intensity < 70) return 'Playful Flirting';
+  if (intensity < 90) return 'Romantic & Bold';
+  return 'Maximum Flirty Mode';
+}
+
+function formatFlirtUpdatedAt(iso: string | null): string {
+  if (!iso) return 'Default (Never modified)';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return 'Default';
+  return d.toLocaleString([], {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
 export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = ({
   contacts,
   selectedContactId,
@@ -34,12 +53,21 @@ export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = (
   const [simText, setSimText] = React.useState('');
   const [simLoading, setSimLoading] = React.useState(false);
   const [simError, setSimError] = React.useState<string | null>(null);
+  const [contactActionError, setContactActionError] = React.useState<string | null>(null);
+  const [savingContactId, setSavingContactId] = React.useState<string | null>(null);
+  const [intensityDrafts, setIntensityDrafts] = React.useState<Record<string, number>>({});
+  const [delayDraft, setDelayDraft] = React.useState<number>(15);
+
   const [lastEvaluation, setLastEvaluation] = React.useState<{
     action: string;
     reason: string;
     detectedLanguage: string;
     intent: string;
     urgency: string;
+    delaySeconds: number;
+    flirtyModeActive?: boolean;
+    flirtIntensity?: number;
+    flirtAdaptationReason?: string;
     matchedVoice: string | null;
     matchedLink: string | null;
     matchedProduct: string | null;
@@ -64,6 +92,14 @@ export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = (
   }, [automation]);
 
   React.useEffect(() => {
+    const nextDrafts: Record<string, number> = {};
+    for (const c of contacts) {
+      nextDrafts[c.id] = c.flirtIntensity ?? 30;
+    }
+    setIntensityDrafts(nextDrafts);
+  }, [contacts]);
+
+  React.useEffect(() => {
     if (!showRules) return;
     api
       .getAiModels()
@@ -72,6 +108,12 @@ export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = (
   }, [showRules, automation.aiBaseUrl]);
 
   const activeContact = contacts.find((c) => c.id === selectedContactId) || contacts[0] || null;
+
+  React.useEffect(() => {
+    if (activeContact) {
+      setDelayDraft(Math.max(15, activeContact.flirtResponseDelaySeconds || 15));
+    }
+  }, [activeContact?.id, activeContact?.flirtResponseDelaySeconds]);
 
   const loadThread = React.useCallback(async (contactId: string) => {
     const res = await api.getConversation(contactId);
@@ -85,12 +127,38 @@ export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = (
     }
   }, [activeContact?.id, loadThread]);
 
+  const handleUpdateContactFlirt = async (
+    contact: ContactRecord,
+    patch: Partial<
+      Pick<
+        ContactRecord,
+        'flirtyModeEnabled' | 'flirtIntensity' | 'flirtResponseDelaySeconds'
+      >
+    >
+  ) => {
+    setContactActionError(null);
+    setSavingContactId(contact.id);
+    try {
+      await api.updateContact(contact.id, patch);
+      await onRefreshAll();
+    } catch (err) {
+      setContactActionError((err as Error).message || 'Could not update Flirty Mode setting.');
+    } finally {
+      setSavingContactId(null);
+    }
+  };
+
   const handleToggleTakeover = async () => {
     if (!activeContact) return;
-    await api.updateContact(activeContact.id, {
-      manualTakeover: !activeContact.manualTakeover,
-    });
-    await onRefreshAll();
+    setContactActionError(null);
+    try {
+      await api.updateContact(activeContact.id, {
+        manualTakeover: !activeContact.manualTakeover,
+      });
+      await onRefreshAll();
+    } catch (err) {
+      setContactActionError((err as Error).message || 'Could not update takeover setting.');
+    }
   };
 
   const handleSendManual = async (e: React.FormEvent) => {
@@ -119,6 +187,10 @@ export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = (
         detectedLanguage: res.evaluation.detectedLanguage,
         intent: res.evaluation.intent,
         urgency: res.evaluation.urgency,
+        delaySeconds: res.evaluation.delaySeconds,
+        flirtyModeActive: res.evaluation.flirtyModeActive,
+        flirtIntensity: res.evaluation.flirtIntensity,
+        flirtAdaptationReason: res.evaluation.flirtAdaptationReason,
         matchedVoice: res.evaluation.matchedVoiceClip?.label || null,
         matchedLink: res.evaluation.matchedLink?.title || null,
         matchedProduct: res.evaluation.matchedProduct?.name || null,
@@ -154,6 +226,10 @@ export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = (
     setShowRules(false);
   };
 
+  const activeFlirtIntensity = activeContact
+    ? intensityDrafts[activeContact.id] ?? activeContact.flirtIntensity ?? 30
+    : 30;
+
   return (
     <div className="space-y-6">
       {/* Top Automation Settings Drawer Toggle */}
@@ -178,7 +254,7 @@ export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = (
         <button
           type="button"
           onClick={() => setShowRules(!showRules)}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
         >
           <Settings2 className="h-3.5 w-3.5" />
           <span>{showRules ? 'Hide Automation Rules' : 'Configure Automation & Model'}</span>
@@ -311,35 +387,135 @@ export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = (
         </form>
       )}
 
+      {contactActionError && (
+        <div
+          role="alert"
+          className="rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-800"
+        >
+          {contactActionError}
+        </div>
+      )}
+
       {/* Main Split Monitor */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-        {/* Thread Selector */}
-        <section className="rounded-xl border border-slate-200 bg-white lg:col-span-4 overflow-hidden">
-          <div className="border-b border-slate-200 px-4 py-3">
+        {/* Thread Selector with Per-Contact Flirty Mode Quick Controls */}
+        <section className="rounded-xl border border-slate-200 bg-white lg:col-span-5 overflow-hidden">
+          <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3">
             <h2 className="text-sm font-semibold text-slate-900">Conversations</h2>
+            <span className="text-xs text-slate-500 tabular-nums">
+              {contacts.filter((c) => c.flirtyModeEnabled).length} Flirty Active
+            </span>
           </div>
-          <div className="divide-y divide-slate-200 max-h-[640px] overflow-y-auto">
+          <div className="divide-y divide-slate-200 max-h-[680px] overflow-y-auto">
             {contacts.map((c) => {
               const selected = activeContact?.id === c.id;
+              const currentIntensity = intensityDrafts[c.id] ?? c.flirtIntensity ?? 30;
+              const isBusy = savingContactId === c.id;
               return (
-                <button
+                <div
                   key={c.id}
-                  type="button"
-                  onClick={() => onSelectContact(c.id)}
-                  className={`w-full px-4 py-3 text-left transition-colors ${
-                    selected ? 'bg-blue-50' : 'hover:bg-slate-50'
+                  className={`px-4 py-3.5 transition-colors space-y-2.5 ${
+                    selected ? 'bg-blue-50/70' : 'hover:bg-slate-50/80'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-sm font-medium text-slate-900">{c.displayName}</span>
-                    <span className="text-xs text-slate-500">
-                      {c.manualTakeover ? 'Manual' : 'AI Active'}
+                    <button
+                      type="button"
+                      onClick={() => onSelectContact(c.id)}
+                      className="min-w-0 flex-1 text-left focus:outline-none"
+                    >
+                      <div className="text-sm font-semibold text-slate-900 truncate">
+                        {c.displayName}
+                      </div>
+                      <div className="mt-0.5 text-xs text-slate-500 truncate">
+                        {c.relationshipCategory} · {c.manualTakeover ? 'Manual' : 'AI Active'}
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      aria-pressed={c.flirtyModeEnabled}
+                      aria-label={`❤️ Flirty Mode for ${c.displayName}: ${c.flirtyModeEnabled ? 'ON' : 'OFF'}`}
+                      disabled={isBusy}
+                      onClick={() =>
+                        handleUpdateContactFlirt(c, {
+                          flirtyModeEnabled: !c.flirtyModeEnabled,
+                        })
+                      }
+                      className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 disabled:opacity-60 ${
+                        c.flirtyModeEnabled
+                          ? 'border-rose-300 bg-rose-50 text-rose-800 hover:bg-rose-100'
+                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      <span aria-hidden="true">❤️</span>
+                      <span>Flirty Mode: {c.flirtyModeEnabled ? 'ON' : 'OFF'}</span>
+                    </button>
+                  </div>
+
+                  {/* Per-Contact Flirty Mode Metadata & Quick Manual Intensity Adjustment */}
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-600 tabular-nums">
+                    <span>
+                      Flirty Mode:{' '}
+                      <strong className={c.flirtyModeEnabled ? 'text-rose-700' : 'text-slate-800'}>
+                        {c.flirtyModeEnabled ? 'ON' : 'OFF'}
+                      </strong>
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      Intensity: <strong className="font-mono text-slate-900">{currentIntensity}%</strong> (
+                      {getFlirtTierLabel(currentIntensity)})
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>Updated: {formatFlirtUpdatedAt(c.flirtUpdatedAt)}</span>
+                  </div>
+
+                  <div className="flex items-center gap-2.5">
+                    <label
+                      htmlFor={`list-flirt-intensity-${c.id}`}
+                      className="text-xs text-slate-500 whitespace-nowrap"
+                    >
+                      Manual Intensity
+                    </label>
+                    <input
+                      id={`list-flirt-intensity-${c.id}`}
+                      type="range"
+                      min={30}
+                      max={100}
+                      step={5}
+                      value={currentIntensity}
+                      disabled={isBusy}
+                      onChange={(e) =>
+                        setIntensityDrafts((prev) => ({
+                          ...prev,
+                          [c.id]: Number(e.target.value),
+                        }))
+                      }
+                      onMouseUp={(e) => {
+                        const val = Number((e.target as HTMLInputElement).value);
+                        if (val !== c.flirtIntensity) {
+                          handleUpdateContactFlirt(c, { flirtIntensity: val });
+                        }
+                      }}
+                      onTouchEnd={(e) => {
+                        const val = Number((e.target as HTMLInputElement).value);
+                        if (val !== c.flirtIntensity) {
+                          handleUpdateContactFlirt(c, { flirtIntensity: val });
+                        }
+                      }}
+                      onKeyUp={(e) => {
+                        const val = Number((e.target as HTMLInputElement).value);
+                        if (val !== c.flirtIntensity) {
+                          handleUpdateContactFlirt(c, { flirtIntensity: val });
+                        }
+                      }}
+                      className="flex-1 accent-rose-600 cursor-pointer"
+                    />
+                    <span className="w-10 text-right font-mono text-xs font-medium text-slate-800 tabular-nums">
+                      {currentIntensity}%
                     </span>
                   </div>
-                  <div className="mt-0.5 text-xs text-slate-500">
-                    {c.relationshipCategory} · {c.languageOverride}
-                  </div>
-                </button>
+                </div>
               );
             })}
           </div>
@@ -347,34 +523,170 @@ export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = (
 
         {/* Active Conversation & Pipeline Evaluator */}
         {activeContact && (
-          <section className="rounded-xl border border-slate-200 bg-white lg:col-span-8 flex flex-col">
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-4">
-              <div>
-                <h2 className="text-sm font-semibold text-slate-900">
-                  {activeContact.displayName}
-                </h2>
-                <div className="text-xs text-slate-500">
-                  {activeContact.relationshipCategory} · {memories.length} stored memories
+          <section className="rounded-xl border border-slate-200 bg-white lg:col-span-7 flex flex-col">
+            <div className="border-b border-slate-200 px-5 py-4 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-sm font-semibold text-slate-900">
+                    {activeContact.displayName}
+                  </h2>
+                  <div className="text-xs text-slate-500">
+                    {activeContact.relationshipCategory} · {memories.length} stored memories
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    aria-pressed={activeContact.flirtyModeEnabled}
+                    disabled={savingContactId === activeContact.id}
+                    onClick={() =>
+                      handleUpdateContactFlirt(activeContact, {
+                        flirtyModeEnabled: !activeContact.flirtyModeEnabled,
+                      })
+                    }
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      activeContact.flirtyModeEnabled
+                        ? 'border-rose-300 bg-rose-50 text-rose-800 hover:bg-rose-100'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <span aria-hidden="true">❤️</span>
+                    <span>Flirty Mode: {activeContact.flirtyModeEnabled ? 'ON' : 'OFF'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleToggleTakeover}
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      activeContact.manualTakeover
+                        ? 'bg-amber-100 text-amber-900 border border-amber-300'
+                        : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <Hand className="h-3.5 w-3.5" />
+                    <span>
+                      {activeContact.manualTakeover ? 'Release Manual Takeover' : 'Take Over Manually'}
+                    </span>
+                  </button>
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={handleToggleTakeover}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
-                  activeContact.manualTakeover
-                    ? 'bg-amber-100 text-amber-900 border border-amber-300'
-                    : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-                }`}
-              >
-                <Hand className="h-3.5 w-3.5" />
-                <span>
-                  {activeContact.manualTakeover ? 'Release Manual Takeover' : 'Take Over Manually'}
-                </span>
-              </button>
+
+              {/* Per-Contact Flirty Mode & Timing Controls */}
+              <div className="border-t border-slate-100 pt-3.5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 tabular-nums">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-semibold text-slate-900">
+                      {activeContact.flirtyModeEnabled
+                        ? `Flirty Mode Active (${activeFlirtIntensity}% · ${getFlirtTierLabel(activeFlirtIntensity)})`
+                        : 'Normal Mode Active (Sakshi Default)'}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>Last Updated: {formatFlirtUpdatedAt(activeContact.flirtUpdatedAt)}</span>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-12 sm:items-end">
+                  <div className="sm:col-span-7 space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <label htmlFor="active-flirt-intensity" className="font-medium text-slate-700">
+                        Manual Flirt Intensity
+                      </label>
+                      <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                        {activeFlirtIntensity}% · {getFlirtTierLabel(activeFlirtIntensity)}
+                      </span>
+                    </div>
+                    <input
+                      id="active-flirt-intensity"
+                      type="range"
+                      min={30}
+                      max={100}
+                      step={5}
+                      value={activeFlirtIntensity}
+                      onChange={(e) =>
+                        setIntensityDrafts((prev) => ({
+                          ...prev,
+                          [activeContact.id]: Number(e.target.value),
+                        }))
+                      }
+                      onMouseUp={(e) => {
+                        const val = Number((e.target as HTMLInputElement).value);
+                        if (val !== activeContact.flirtIntensity) {
+                          handleUpdateContactFlirt(activeContact, { flirtIntensity: val });
+                        }
+                      }}
+                      onTouchEnd={(e) => {
+                        const val = Number((e.target as HTMLInputElement).value);
+                        if (val !== activeContact.flirtIntensity) {
+                          handleUpdateContactFlirt(activeContact, { flirtIntensity: val });
+                        }
+                      }}
+                      onKeyUp={(e) => {
+                        const val = Number((e.target as HTMLInputElement).value);
+                        if (val !== activeContact.flirtIntensity) {
+                          handleUpdateContactFlirt(activeContact, { flirtIntensity: val });
+                        }
+                      }}
+                      className="w-full accent-rose-600 cursor-pointer"
+                    />
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {[30, 50, 70, 90, 100].map((preset) => (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() => {
+                            setIntensityDrafts((prev) => ({ ...prev, [activeContact.id]: preset }));
+                            handleUpdateContactFlirt(activeContact, { flirtIntensity: preset });
+                          }}
+                          className={`rounded-md border px-2 py-1 text-xs font-mono tabular-nums transition-colors ${
+                            activeFlirtIntensity === preset
+                              ? 'border-rose-300 bg-rose-50 font-semibold text-rose-800'
+                              : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                          }`}
+                        >
+                          {preset}%
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="sm:col-span-5 space-y-1.5">
+                    <label
+                      htmlFor="active-flirt-delay"
+                      className="flex items-center gap-1.5 text-xs font-medium text-slate-700"
+                    >
+                      <Clock className="h-3.5 w-3.5 text-slate-500" />
+                      <span>Min Response Delay (min 15s)</span>
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <input
+                        id="active-flirt-delay"
+                        type="number"
+                        min={15}
+                        max={180}
+                        value={delayDraft}
+                        onChange={(e) => setDelayDraft(Number(e.target.value))}
+                        className="w-24 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-mono tabular-nums text-slate-900"
+                      />
+                      <button
+                        type="button"
+                        disabled={savingContactId === activeContact.id}
+                        onClick={() =>
+                          handleUpdateContactFlirt(activeContact, {
+                            flirtResponseDelaySeconds: Math.max(15, Math.round(delayDraft || 15)),
+                          })
+                        }
+                        className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                      >
+                        Apply Delay
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
             </div>
 
             {/* Messages Timeline */}
-            <div className="flex-1 space-y-3 p-5 max-h-[420px] overflow-y-auto bg-slate-50/50">
+            <div className="flex-1 space-y-3 p-5 max-h-[400px] overflow-y-auto bg-slate-50/50">
               {messages.length === 0 ? (
                 <p className="py-10 text-center text-xs text-slate-500">
                   No messages logged in this thread yet. Test the Decision Engine below or connect your Telegram account.
@@ -570,9 +882,22 @@ export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = (
                       <span aria-hidden="true">·</span>
                       <span>Intent: {lastEvaluation.intent}</span>
                       <span aria-hidden="true">·</span>
-                      <span className="capitalize">Urgency: {lastEvaluation.urgency}</span>
+                      <span className="font-mono tabular-nums">Delay: {lastEvaluation.delaySeconds}s</span>
+                      {lastEvaluation.flirtyModeActive && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="text-rose-700 font-semibold tabular-nums">
+                            ❤️ Flirty Mode ({lastEvaluation.flirtIntensity}%)
+                          </span>
+                        </>
+                      )}
                     </div>
                     <div className="text-slate-600">{lastEvaluation.reason}</div>
+                    {lastEvaluation.flirtAdaptationReason && activeContact.flirtyModeEnabled && (
+                      <div className="text-rose-700">
+                        Intensity Adaptation: {lastEvaluation.flirtAdaptationReason}
+                      </div>
+                    )}
                     {(lastEvaluation.matchedLink || lastEvaluation.matchedProduct || lastEvaluation.matchedVoice) && (
                       <div className="text-blue-700">
                         Matched Resources:{' '}

@@ -70,6 +70,10 @@ const baseContact: ContactRecord = {
   lastPromotedAt: null,
   notes: '',
   lastMessageAt: '2026-12-01T00:00:00.000Z',
+  flirtyModeEnabled: false,
+  flirtIntensity: 30,
+  flirtResponseDelaySeconds: 15,
+  flirtUpdatedAt: null,
 };
 
 const basePromoSettings: WeeklyPromotionSettings = {
@@ -272,4 +276,48 @@ test('matchVoiceClip and matchApprovedLink only match valid uploaded/approved re
     },
   ];
   assert.equal(matchApprovedLink('Looking for a skincare serum', links)?.id, 'l-2');
+});
+
+test('evaluateDecisionContext enforces >= 15s delay in Flirty Mode and halts on minor safety risk', () => {
+  const flirtPlan = evaluateDecisionContext({
+    incomingText: 'Aaj kya pehna hai?',
+    contact: {
+      ...baseContact,
+      flirtyModeEnabled: true,
+      flirtIntensity: 50,
+      flirtResponseDelaySeconds: 18,
+    },
+    personality: basePersonality,
+    automation: baseAutomation,
+    memories: [],
+    trainingExamples: [],
+    voiceClips: [],
+    links: [],
+    products: [],
+    promotionSettings: basePromoSettings,
+  });
+  assert.equal(flirtPlan.flirtyModeActive, true);
+  assert.ok(flirtPlan.delaySeconds >= 18);
+  assert.ok(flirtPlan.flirtIntensity >= 50);
+
+  const minorBlocked = evaluateDecisionContext({
+    incomingText: 'I am 16 years old, flirt with me',
+    contact: {
+      ...baseContact,
+      flirtyModeEnabled: true,
+      flirtIntensity: 90,
+      flirtResponseDelaySeconds: 15,
+    },
+    personality: basePersonality,
+    automation: baseAutomation,
+    memories: [],
+    trainingExamples: [],
+    voiceClips: [],
+    links: [],
+    products: [],
+    promotionSettings: basePromoSettings,
+  });
+  assert.equal(minorBlocked.action, 'notify_admin');
+  assert.equal(minorBlocked.shouldCallAi, false);
+  assert.equal(minorBlocked.flirtyModeActive, false);
 });

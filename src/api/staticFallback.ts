@@ -95,6 +95,10 @@ function createInitialStore(): StaticStore {
         lastPromotedAt: null,
         notes: 'College friend, enjoys morning strength workouts and tech gadgets.',
         lastMessageAt: t1,
+        flirtyModeEnabled: false,
+        flirtIntensity: 30,
+        flirtResponseDelaySeconds: 15,
+        flirtUpdatedAt: null,
       },
       {
         id: 'c-ananya',
@@ -112,6 +116,10 @@ function createInitialStore(): StaticStore {
         lastPromotedAt: null,
         notes: 'Asked about Vitamin C skincare routine and morning serum pricing.',
         lastMessageAt: t2,
+        flirtyModeEnabled: false,
+        flirtIntensity: 30,
+        flirtResponseDelaySeconds: 15,
+        flirtUpdatedAt: null,
       },
       {
         id: 'c-vikram',
@@ -129,6 +137,10 @@ function createInitialStore(): StaticStore {
         lastPromotedAt: new Date(Date.now() - 1000 * 60 * 60 * 24 * 9).toISOString(),
         notes: 'Founder of Patel Logistics; evaluating 1:1 growth advisory.',
         lastMessageAt: t3,
+        flirtyModeEnabled: false,
+        flirtIntensity: 30,
+        flirtResponseDelaySeconds: 15,
+        flirtUpdatedAt: null,
       },
       {
         id: 'c-meera',
@@ -146,6 +158,10 @@ function createInitialStore(): StaticStore {
         lastPromotedAt: new Date(Date.now() - 1000 * 60 * 60 * 24 * 12).toISOString(),
         notes: 'Purchased hydration kit last month; prefers polite Hindi.',
         lastMessageAt: t4,
+        flirtyModeEnabled: false,
+        flirtIntensity: 30,
+        flirtResponseDelaySeconds: 15,
+        flirtUpdatedAt: null,
       },
       {
         id: 'c-kabir',
@@ -163,6 +179,10 @@ function createInitialStore(): StaticStore {
         lastPromotedAt: null,
         notes: 'Paused for manual handling during sensitive family update.',
         lastMessageAt: t5,
+        flirtyModeEnabled: false,
+        flirtIntensity: 30,
+        flirtResponseDelaySeconds: 15,
+        flirtUpdatedAt: null,
       },
     ],
     memories: [
@@ -392,7 +412,21 @@ export function loadStaticStore(): StaticStore {
             ...initial.promotionSettings,
             ...(parsed.promotionSettings || {}),
           },
-          contacts: Array.isArray(parsed.contacts) ? parsed.contacts : initial.contacts,
+          contacts: Array.isArray(parsed.contacts)
+            ? parsed.contacts.map((c) => ({
+                ...c,
+                flirtyModeEnabled: Boolean(c.flirtyModeEnabled),
+                flirtIntensity:
+                  typeof c.flirtIntensity === 'number'
+                    ? Math.min(100, Math.max(30, Math.round(c.flirtIntensity)))
+                    : 30,
+                flirtResponseDelaySeconds:
+                  typeof c.flirtResponseDelaySeconds === 'number'
+                    ? Math.max(15, Math.round(c.flirtResponseDelaySeconds))
+                    : 15,
+                flirtUpdatedAt: c.flirtUpdatedAt || null,
+              }))
+            : initial.contacts,
           memories: Array.isArray(parsed.memories) ? parsed.memories : initial.memories,
           training: Array.isArray(parsed.training) ? parsed.training : initial.training,
           trainingInstructions: Array.isArray(parsed.trainingInstructions)

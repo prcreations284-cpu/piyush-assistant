@@ -42,8 +42,17 @@ import {
   updateTrainingInstruction,
 } from './server/db.ts';
 import { evaluateDecisionContext } from './server/engine/decisionEngine.ts';
+import {
+  calculateNaturalFlirtDelayMs,
+  clampFlirtDelay,
+  clampFlirtIntensity,
+  splitWhatsAppStyleMessages,
+} from './server/engine/flirtyMode.ts';
 import { mtprotoService } from './server/telegram/mtprotoService.ts';
 import type { DecisionEvaluationResult, MessageRecord, TrainingInstruction } from './server/types.ts';
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const contactPipelineQueues = new Map<string, Promise<void>>();
 
 initDatabase();
 
@@ -186,6 +195,18 @@ async function processIncomingMessagePipeline(params: {
     logActivity('automation', 'alert', `Sensitive topic detected from ${contact.displayName}. Paused automation and flagged admin.`, contact.id);
   }
 
+  if (plan.flirtEvaluation.isMinorRisk && contact.flirtyModeEnabled) {
+    db.prepare(
+      'UPDATE contacts SET flirty_mode_enabled = 0, flirt_intensity = 30, flirt_updated_at = ? WHERE id = ?'
+    ).run(now, contact.id);
+    logActivity('security', 'alert', `Minor-safety guardrail disabled Flirty Mode for ${contact.displayName}.`, contact.id);
+  } else if (contact.flirtyModeEnabled && plan.flirtEvaluation.changed) {
+    db.prepare(
+      'UPDATE contacts SET flirt_intensity = ?, flirt_updated_at = ? WHERE id = ?'
+    ).run(plan.flirtEvaluation.nextIntensity, now, contact.id);
+    logActivity('ai_decision', 'info', `${contact.displayName}: ${plan.flirtEvaluation.reason}`, contact.id);
+  }
+
   let proposedReply: string | null = null;
   let outgoingMessage: MessageRecord | null = null;
   let aiError: string | undefined;
@@ -195,7 +216,11 @@ async function processIncomingMessagePipeline(params: {
       const trainingInstructions = listTrainingInstructions();
       const generated = await generatePersonalAiReply({
         incomingText: params.incomingText,
-        contact,
+        contact: {
+          ...contact,
+          flirtyModeEnabled: plan.flirtyModeActive,
+          flirtIntensity: plan.flirtIntensity,
+        },
         personality,
         automation,
         memories,
@@ -203,7 +228,11 @@ async function processIncomingMessagePipeline(params: {
         plan,
         trainingInstructions,
       });
-      proposedReply = generated.replyText;
+      const rawReply = generated.replyText;
+      const bubbles = plan.flirtyModeActive
+        ? splitWhatsAppStyleMessages(rawReply)
+        : [rawReply.trim()].filter(Boolean);
+      proposedReply = bubbles.join('\n');
 
       if (generated.extractedMemory) {
         const memId = `m-${crypto.randomUUID().slice(0, 8)}`;
@@ -217,11 +246,27 @@ async function processIncomingMessagePipeline(params: {
         plan.action === 'request_approval' ? 'pending_approval' : 'sent';
 
       if (outStatus === 'sent' && params.deliverViaTelegram && mtprotoService.getStatus().connected) {
-        await mtprotoService.sendMessage(
-          contact.telegramUserId,
-          proposedReply,
-          params.telegramMessageId
-        );
+        const delayMs = plan.flirtyModeActive
+          ? calculateNaturalFlirtDelayMs(contact.flirtResponseDelaySeconds, proposedReply)
+          : Math.max(0, plan.delaySeconds) * 1000;
+        if (delayMs > 0) {
+          await sleep(delayMs);
+        }
+
+        const latestContact = getContactById(contact.id);
+        if (latestContact && !latestContact.manualTakeover && latestContact.automationAllowed) {
+          const toSend = bubbles.length > 0 ? bubbles : [proposedReply];
+          for (let i = 0; i < toSend.length; i++) {
+            if (i > 0) {
+              await sleep(2200 + Math.round(Math.random() * 1400));
+            }
+            await mtprotoService.sendMessage(
+              contact.telegramUserId,
+              toSend[i],
+              i === 0 ? params.telegramMessageId : undefined
+            );
+          }
+        }
       }
 
       outgoingMessage = {
@@ -293,6 +338,9 @@ async function processIncomingMessagePipeline(params: {
       emotionalContext: plan.emotionalContext,
       shouldReply: plan.shouldCallAi && Boolean(proposedReply),
       delaySeconds: plan.delaySeconds,
+      flirtyModeActive: plan.flirtyModeActive,
+      flirtIntensity: plan.flirtIntensity,
+      flirtAdaptationReason: plan.flirtEvaluation.reason,
       proposedReply,
       matchedVoiceClip: plan.matchedVoiceClip,
       matchedLink: plan.matchedLink,
@@ -300,11 +348,15 @@ async function processIncomingMessagePipeline(params: {
       usedMemories: memories,
       usedTrainingExamples: plan.scopedTrainingExamples,
       requiresAdminAttention: plan.requiresAdminAttention,
+    } as DecisionEvaluationResult & {
+      flirtyModeActive: boolean;
+      flirtIntensity: number;
+      flirtAdaptationReason: string;
     },
   };
 }
 
-// Wire real MTProto incoming messages into the pipeline
+// Wire real MTProto incoming messages into the pipeline (queued per contact to keep natural spacing)
 mtprotoService.registerIncomingHandler(async (payload) => {
   const existing = db
     .prepare('SELECT id FROM contacts WHERE telegram_user_id = ?')
@@ -317,8 +369,9 @@ mtprotoService.registerIncomingHandler(async (payload) => {
       INSERT INTO contacts (
         id, telegram_user_id, display_name, username, phone, relationship_category,
         language_override, automation_allowed, manual_takeover, custom_rule_action,
-        reply_delay_seconds, promotional_opt_in, last_promoted_at, notes, last_message_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        reply_delay_seconds, promotional_opt_in, last_promoted_at, notes, last_message_at,
+        flirty_mode_enabled, flirt_intensity, flirt_response_delay_seconds, flirt_updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       contactId,
       payload.telegramUserId,
@@ -334,16 +387,27 @@ mtprotoService.registerIncomingHandler(async (payload) => {
       0,
       null,
       'Auto-created from incoming MTProto private chat.',
-      new Date().toISOString()
+      new Date().toISOString(),
+      0,
+      30,
+      15,
+      null
     );
   }
 
-  await processIncomingMessagePipeline({
-    contactId,
-    incomingText: payload.text,
-    telegramMessageId: payload.telegramMessageId,
-    deliverViaTelegram: true,
-  });
+  const prevTask = contactPipelineQueues.get(contactId) || Promise.resolve();
+  const nextTask = prevTask
+    .catch(() => {})
+    .then(() =>
+      processIncomingMessagePipeline({
+        contactId: contactId!,
+        incomingText: payload.text,
+        telegramMessageId: payload.telegramMessageId,
+        deliverViaTelegram: true,
+      }).then(() => {})
+    );
+  contactPipelineQueues.set(contactId, nextTask);
+  await nextTask;
 });
 
 // ======================== API ROUTES ========================
@@ -732,30 +796,73 @@ app.post('/api/contacts', (req, res) => {
 });
 
 app.put('/api/contacts/:id', (req, res) => {
-  const existing = getContactById(req.params.id);
-  if (!existing) return res.status(404).json({ error: 'Contact not found.' });
-  const next = { ...existing, ...req.body };
-  db.prepare(`
-    UPDATE contacts SET
-      display_name = ?, username = ?, relationship_category = ?, language_override = ?,
-      automation_allowed = ?, manual_takeover = ?, custom_rule_action = ?,
-      reply_delay_seconds = ?, promotional_opt_in = ?, notes = ?
-    WHERE id = ?
-  `).run(
-    next.displayName,
-    next.username,
-    next.relationshipCategory,
-    next.languageOverride,
-    next.automationAllowed ? 1 : 0,
-    next.manualTakeover ? 1 : 0,
-    next.customRuleAction,
-    Number(next.replyDelaySeconds),
-    next.promotionalOptIn ? 1 : 0,
-    next.notes,
-    req.params.id
-  );
-  logActivity('automation', 'info', `Updated settings for ${next.displayName}.`, req.params.id);
-  res.json(getContactById(req.params.id));
+  try {
+    const existing = getContactById(req.params.id);
+    if (!existing) return res.status(404).json({ error: 'Contact not found.' });
+    const next = { ...existing, ...req.body };
+
+    const flirtToggled =
+      req.body?.flirtyModeEnabled !== undefined &&
+      Boolean(req.body.flirtyModeEnabled) !== existing.flirtyModeEnabled;
+    const flirtFieldTouched =
+      req.body?.flirtyModeEnabled !== undefined ||
+      req.body?.flirtIntensity !== undefined ||
+      req.body?.flirtResponseDelaySeconds !== undefined;
+
+    const nextFlirtEnabled = Boolean(next.flirtyModeEnabled);
+    const nextFlirtIntensity = clampFlirtIntensity(next.flirtIntensity);
+    const nextFlirtDelay = clampFlirtDelay(next.flirtResponseDelaySeconds);
+    const nextFlirtUpdatedAt = flirtFieldTouched
+      ? new Date().toISOString()
+      : existing.flirtUpdatedAt;
+
+    db.prepare(`
+      UPDATE contacts SET
+        display_name = ?, username = ?, relationship_category = ?, language_override = ?,
+        automation_allowed = ?, manual_takeover = ?, custom_rule_action = ?,
+        reply_delay_seconds = ?, promotional_opt_in = ?, notes = ?,
+        flirty_mode_enabled = ?, flirt_intensity = ?, flirt_response_delay_seconds = ?, flirt_updated_at = ?
+      WHERE id = ?
+    `).run(
+      next.displayName,
+      next.username,
+      next.relationshipCategory,
+      next.languageOverride,
+      next.automationAllowed ? 1 : 0,
+      next.manualTakeover ? 1 : 0,
+      next.customRuleAction,
+      Number(next.replyDelaySeconds),
+      next.promotionalOptIn ? 1 : 0,
+      next.notes,
+      nextFlirtEnabled ? 1 : 0,
+      nextFlirtIntensity,
+      nextFlirtDelay,
+      nextFlirtUpdatedAt,
+      req.params.id
+    );
+
+    if (flirtToggled) {
+      logActivity(
+        'automation',
+        'info',
+        `❤️ Flirty Mode turned ${nextFlirtEnabled ? 'ON' : 'OFF'} for ${next.displayName} (Intensity: ${nextFlirtIntensity}%, Min Delay: ${nextFlirtDelay}s).`,
+        req.params.id
+      );
+    } else if (flirtFieldTouched) {
+      logActivity(
+        'automation',
+        'info',
+        `Updated Flirty Mode settings for ${next.displayName}: ${nextFlirtEnabled ? 'ON' : 'OFF'}, Intensity ${nextFlirtIntensity}%, Delay ${nextFlirtDelay}s.`,
+        req.params.id
+      );
+    } else {
+      logActivity('automation', 'info', `Updated settings for ${next.displayName}.`, req.params.id);
+    }
+
+    res.json(getContactById(req.params.id));
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message });
+  }
 });
 
 app.get('/api/contacts/:id/memories', (req, res) => {

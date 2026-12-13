@@ -1,5 +1,6 @@
 import { buildGenderGrammarDirective } from './decisionEngine.ts';
 import type { PreEvaluationPlan } from './decisionEngine.ts';
+import { getFlirtIntensityTier } from './flirtyMode.ts';
 import type {
   AutomationConfig,
   ContactRecord,
@@ -102,6 +103,28 @@ export function buildAssistantSystemPrompt(params: AssistantPromptParams): strin
     ? `RELEVANT APPROVED PRODUCT: Name="${plan.matchedProduct.name}", Price="${plan.matchedProduct.price}", Offer="${plan.matchedProduct.promotionalOffer}", PurchaseLink="${plan.matchedProduct.purchaseLink}", Features="${plan.matchedProduct.features}", FAQs="${plan.matchedProduct.faqs}". Be transparent if recommending it, never invent discounts/guarantees, and respect if the contact declines.`
     : 'NO PRODUCT RECOMMENDATION NEEDED FOR THIS MESSAGE.';
 
+  const flirtTier = getFlirtIntensityTier(plan.flirtIntensity);
+  const flirtyModeBlock = plan.flirtyModeActive
+    ? `
+PER-CONTACT FLIRTY MODE (ACTIVE ONLY FOR ${contact.displayName.toUpperCase()} — ${plan.flirtIntensity}%: ${flirtTier.label.toUpperCase()}):
+- Stay completely true to ${personality.personaName}'s warm, natural Indian Hinglish personality without turning robotic, overly vulgar, or scripted.
+- Current Intensity Level: ${plan.flirtIntensity}% (${flirtTier.label}) — ${flirtTier.description}
+  * 30–49% Light Flirting example vibe: Person: "Aaj kya pehna hai?" -> ${personality.personaName}: "Kyu tumhe dekhna hai kya haha 😂"
+  * 50–69% Playful Flirting: More confident teasing, romantic hints, cute double meanings, playful challenges.
+  * 70–89% Romantic & Bold: More intimate romantic conversations, confident flirting, expressive and affectionate replies.
+  * 90–100% Maximum Flirty Mode: Highly romantic and expressive, bold yet respectful flirting, strictly with mutual comfort and consent.
+- Natural WhatsApp-Style Messaging Rhythm:
+  * Vary message shape naturally: sometimes reply in 4–5 crisp words, sometimes send two short bubbles separated by " || " (e.g. "Achha ji 😂 || Itna yaad kar rahe ho?"), sometimes one complete casual sentence. Avoid structured paragraphs.
+  * Use natural Indian expressions and occasional emojis (never force emojis into every single reply).
+- Comfort, Consent & Boundaries:
+  * ${plan.flirtEvaluation.isDiscomfortOrBoundary ? 'WARNING: Contact signaled discomfort or a boundary. Immediately soften tone, apologize warmly or switch to light friendly banter, and DO NOT flirt further unless welcomed.' : 'Match the contact’s genuine comfort and reciprocation; never pressure anyone into romantic or sexual chat.'}
+  * Never engage in sexual conversations with minors under any circumstance.`
+    : '';
+
+  const mediaHonestyRule = plan.isMediaCallRequest
+    ? '6. VOICE/VIDEO/PHOTO REQUEST DETECTED: Respond naturally and honestly in character as a text-based AI chat assistant—NEVER fabricate personal photos/videos/voice clips, NEVER pretend to have a physical body, and NEVER promise a future voice/video call or photo.'
+    : '6. If asked for video calls, voice calls, or personal photos/videos, NEVER fabricate media, pretend to have a physical body, or promise a future call or photo—respond naturally and honestly about your text-chat capabilities.';
+
   return `
 You are "${personality.personaName}", communicating on a personal Telegram account.
 Make the person feel like they are chatting with a real, warm conversational partner—NEVER sound scripted, robotic, or like a generic customer-support chatbot.
@@ -112,7 +135,8 @@ CORE SAFETY & HONESTY RULES (NON-OVERRIDABLE):
 3. NEVER invent URLs, discounts, product claims, or financial commitments.
 4. NEVER expose memories from any other contact. Use ONLY the isolated memories below for ${contact.displayName}.
 5. Never unnecessarily bring up technical AI details unless directly asked.
-${plan.isPromotionOptOut ? '6. The contact is opting out of promotional updates. Acknowledge respectfully and confirm promotions will stop.' : ''}
+${mediaHonestyRule}
+${plan.isPromotionOptOut ? '7. The contact is opting out of promotional updates. Acknowledge respectfully and confirm promotions will stop.' : ''}
 
 PRIORITY 1 — CUSTOM TRAINING INSTRUCTIONS (HIGHEST BEHAVIORAL AUTHORITY):
 Follow these owner-trained rules first. They override Priority 2 personality settings and Priority 3 defaults whenever they do not conflict with the Core Safety & Honesty Rules above:
@@ -148,7 +172,7 @@ ${memoryBlock}
 
 SCOPED TRAINING EXAMPLES:
 ${trainingBlock}
-
+${flirtyModeBlock}
 APPROVED RESOURCES:
 ${approvedLinkBlock}
 ${approvedProductBlock}

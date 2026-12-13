@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { clampFlirtDelay, clampFlirtIntensity } from './engine/flirtyMode.ts';
 import {
   DEFAULT_ASSISTANT_NAME,
   getDefaultSakshiPersonality,
@@ -166,7 +167,11 @@ export function initDatabase(): void {
       promotional_opt_in INTEGER NOT NULL,
       last_promoted_at TEXT,
       notes TEXT NOT NULL,
-      last_message_at TEXT NOT NULL
+      last_message_at TEXT NOT NULL,
+      flirty_mode_enabled INTEGER NOT NULL DEFAULT 0,
+      flirt_intensity INTEGER NOT NULL DEFAULT 30,
+      flirt_response_delay_seconds INTEGER NOT NULL DEFAULT 15,
+      flirt_updated_at TEXT
     );
 
     CREATE TABLE IF NOT EXISTS memories (
@@ -364,6 +369,26 @@ function seedInitialData(): void {
   }
   try {
     db.exec("ALTER TABLE telegram_session ADD COLUMN manual_disconnected INTEGER NOT NULL DEFAULT 0");
+  } catch {
+    // Column already exists
+  }
+  try {
+    db.exec("ALTER TABLE contacts ADD COLUMN flirty_mode_enabled INTEGER NOT NULL DEFAULT 0");
+  } catch {
+    // Column already exists
+  }
+  try {
+    db.exec("ALTER TABLE contacts ADD COLUMN flirt_intensity INTEGER NOT NULL DEFAULT 30");
+  } catch {
+    // Column already exists
+  }
+  try {
+    db.exec("ALTER TABLE contacts ADD COLUMN flirt_response_delay_seconds INTEGER NOT NULL DEFAULT 15");
+  } catch {
+    // Column already exists
+  }
+  try {
+    db.exec("ALTER TABLE contacts ADD COLUMN flirt_updated_at TEXT");
   } catch {
     // Column already exists
   }
@@ -772,30 +797,7 @@ export function updateAutomationConfig(patch: Partial<AutomationConfig>): Automa
   return next;
 }
 
-export function listContacts(): ContactRecord[] {
-  const rows = db.prepare('SELECT * FROM contacts ORDER BY last_message_at DESC').all() as Array<Record<string, unknown>>;
-  return rows.map((row) => ({
-    id: String(row.id),
-    telegramUserId: String(row.telegram_user_id),
-    displayName: String(row.display_name),
-    username: String(row.username),
-    phone: String(row.phone),
-    relationshipCategory: row.relationship_category as ContactRecord['relationshipCategory'],
-    languageOverride: row.language_override as ContactRecord['languageOverride'],
-    automationAllowed: Boolean(row.automation_allowed),
-    manualTakeover: Boolean(row.manual_takeover),
-    customRuleAction: row.custom_rule_action as ContactRecord['customRuleAction'],
-    replyDelaySeconds: Number(row.reply_delay_seconds),
-    promotionalOptIn: Boolean(row.promotional_opt_in),
-    lastPromotedAt: row.last_promoted_at ? String(row.last_promoted_at) : null,
-    notes: String(row.notes),
-    lastMessageAt: String(row.last_message_at),
-  }));
-}
-
-export function getContactById(id: string): ContactRecord | null {
-  const row = db.prepare('SELECT * FROM contacts WHERE id = ?').get(id) as Record<string, unknown> | undefined;
-  if (!row) return null;
+function mapContactRow(row: Record<string, unknown>): ContactRecord {
   return {
     id: String(row.id),
     telegramUserId: String(row.telegram_user_id),
@@ -812,7 +814,22 @@ export function getContactById(id: string): ContactRecord | null {
     lastPromotedAt: row.last_promoted_at ? String(row.last_promoted_at) : null,
     notes: String(row.notes),
     lastMessageAt: String(row.last_message_at),
+    flirtyModeEnabled: Boolean(row.flirty_mode_enabled),
+    flirtIntensity: clampFlirtIntensity(row.flirt_intensity),
+    flirtResponseDelaySeconds: clampFlirtDelay(row.flirt_response_delay_seconds),
+    flirtUpdatedAt: row.flirt_updated_at ? String(row.flirt_updated_at) : null,
   };
+}
+
+export function listContacts(): ContactRecord[] {
+  const rows = db.prepare('SELECT * FROM contacts ORDER BY last_message_at DESC').all() as Array<Record<string, unknown>>;
+  return rows.map(mapContactRow);
+}
+
+export function getContactById(id: string): ContactRecord | null {
+  const row = db.prepare('SELECT * FROM contacts WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+  if (!row) return null;
+  return mapContactRow(row);
 }
 
 export function listMemoriesForContact(contactId: string): MemoryItem[] {

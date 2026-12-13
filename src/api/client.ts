@@ -426,6 +426,10 @@ export const api = {
           lastPromotedAt: null,
           notes: payload.notes || '',
           lastMessageAt: new Date().toISOString(),
+          flirtyModeEnabled: false,
+          flirtIntensity: 30,
+          flirtResponseDelaySeconds: 15,
+          flirtUpdatedAt: null,
         });
         saveStaticStore(s);
         return s.contacts;
@@ -441,7 +445,27 @@ export const api = {
       },
       () => {
         const s = loadStaticStore();
-        s.contacts = s.contacts.map((c) => (c.id === id ? { ...c, ...patch } : c));
+        const flirtChanged =
+          patch.flirtyModeEnabled !== undefined ||
+          patch.flirtIntensity !== undefined ||
+          patch.flirtResponseDelaySeconds !== undefined;
+        s.contacts = s.contacts.map((c) =>
+          c.id === id
+            ? {
+                ...c,
+                ...patch,
+                flirtIntensity:
+                  patch.flirtIntensity !== undefined
+                    ? Math.min(100, Math.max(30, Math.round(patch.flirtIntensity)))
+                    : c.flirtIntensity,
+                flirtResponseDelaySeconds:
+                  patch.flirtResponseDelaySeconds !== undefined
+                    ? Math.max(15, Math.round(patch.flirtResponseDelaySeconds))
+                    : c.flirtResponseDelaySeconds,
+                flirtUpdatedAt: flirtChanged ? new Date().toISOString() : c.flirtUpdatedAt,
+              }
+            : c
+        );
         saveStaticStore(s);
         return s.contacts.find((c) => c.id === id)!;
       }
@@ -739,6 +763,9 @@ export const api = {
         emotionalContext: string;
         shouldReply: boolean;
         delaySeconds: number;
+        flirtyModeActive?: boolean;
+        flirtIntensity?: number;
+        flirtAdaptationReason?: string;
         proposedReply: string | null;
         matchedVoiceClip: VoiceClip | null;
         matchedLink: LinkResource | null;

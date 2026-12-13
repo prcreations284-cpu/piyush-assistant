@@ -12,6 +12,12 @@ import type {
   VoiceClip,
   WeeklyPromotionSettings,
 } from '../types.ts';
+import {
+  clampFlirtDelay,
+  clampFlirtIntensity,
+  evaluateFlirtAdaptation,
+  type FlirtEvaluation,
+} from './flirtyMode.ts';
 
 export interface DecisionInput {
   incomingText: string;
@@ -44,6 +50,10 @@ export interface PreEvaluationPlan {
   matchedLink: LinkResource | null;
   matchedProduct: ProductItem | null;
   scopedTrainingExamples: TrainingExample[];
+  flirtyModeActive: boolean;
+  flirtIntensity: number;
+  isMediaCallRequest: boolean;
+  flirtEvaluation: FlirtEvaluation;
 }
 
 const HINDI_DEVANAGARI_REGEX = /[\u0900-\u097F]/;
@@ -340,9 +350,18 @@ export function evaluateDecisionContext(input: DecisionInput): PreEvaluationPlan
   );
   const scopedTrainingExamples = filterTrainingExamplesByScope(trainingExamples, contact);
 
-  const isSensitive = SENSITIVE_KEYWORDS.some((kw) => lower.includes(kw));
+  const flirtEvaluation = evaluateFlirtAdaptation({
+    flirtyModeEnabled: Boolean(contact.flirtyModeEnabled),
+    currentIntensity: clampFlirtIntensity(contact.flirtIntensity),
+    incomingText,
+  });
+
+  const isSensitive =
+    SENSITIVE_KEYWORDS.some((kw) => lower.includes(kw)) || flirtEvaluation.isMinorRisk;
   const isAiIdentityQuery = AI_IDENTITY_PATTERNS.some((pat) => lower.includes(pat));
   const isPromotionOptOut = PROMO_OPT_OUT_PATTERNS.some((pat) => lower.includes(pat));
+  const flirtyModeActive = Boolean(contact.flirtyModeEnabled) && !flirtEvaluation.isMinorRisk;
+  const effectiveFlirtIntensity = flirtEvaluation.nextIntensity;
 
   let intent = 'general_conversation';
   let urgency: 'low' | 'medium' | 'high' = 'low';
@@ -402,6 +421,10 @@ export function evaluateDecisionContext(input: DecisionInput): PreEvaluationPlan
       matchedLink: null,
       matchedProduct: null,
       scopedTrainingExamples,
+      flirtyModeActive,
+      flirtIntensity: effectiveFlirtIntensity,
+      isMediaCallRequest: flirtEvaluation.isMediaCallRequest,
+      flirtEvaluation,
     };
   }
 
@@ -427,6 +450,10 @@ export function evaluateDecisionContext(input: DecisionInput): PreEvaluationPlan
       matchedLink: null,
       matchedProduct: null,
       scopedTrainingExamples,
+      flirtyModeActive,
+      flirtIntensity: effectiveFlirtIntensity,
+      isMediaCallRequest: flirtEvaluation.isMediaCallRequest,
+      flirtEvaluation,
     };
   }
 
@@ -434,7 +461,9 @@ export function evaluateDecisionContext(input: DecisionInput): PreEvaluationPlan
   if (isSensitive && automation.sensitiveTopicPause) {
     return {
       action: 'notify_admin',
-      reason: 'Sensitive or emergency keywords detected. Automation paused and admin notified.',
+      reason: flirtEvaluation.isMinorRisk
+        ? 'Minor safety rule triggered: romantic/flirtatious conversation halted and admin notified.'
+        : 'Sensitive or emergency keywords detected. Automation paused and admin notified.',
       detectedLanguage,
       intent,
       urgency: 'high',
@@ -449,6 +478,10 @@ export function evaluateDecisionContext(input: DecisionInput): PreEvaluationPlan
       matchedLink: null,
       matchedProduct: null,
       scopedTrainingExamples,
+      flirtyModeActive: false,
+      flirtIntensity: effectiveFlirtIntensity,
+      isMediaCallRequest: flirtEvaluation.isMediaCallRequest,
+      flirtEvaluation,
     };
   }
 
@@ -471,8 +504,17 @@ export function evaluateDecisionContext(input: DecisionInput): PreEvaluationPlan
       matchedLink: null,
       matchedProduct: null,
       scopedTrainingExamples,
+      flirtyModeActive,
+      flirtIntensity: effectiveFlirtIntensity,
+      isMediaCallRequest: flirtEvaluation.isMediaCallRequest,
+      flirtEvaluation,
     };
   }
+
+  const baseDelay = contact.replyDelaySeconds || automation.defaultDelaySeconds;
+  const effectiveDelay = flirtyModeActive
+    ? Math.max(baseDelay, clampFlirtDelay(contact.flirtResponseDelaySeconds))
+    : baseDelay;
 
   // 4. Assisted mode or per-contact rule requiring approval
   if (
@@ -483,14 +525,14 @@ export function evaluateDecisionContext(input: DecisionInput): PreEvaluationPlan
       action: 'request_approval',
       reason:
         automation.operatingMode === 'assisted'
-          ? 'Assisted Mode active: AI generated a contextual draft for admin approval.'
+          ? `Assisted Mode active${flirtyModeActive ? ` (Flirty Mode ON · ${effectiveFlirtIntensity}%)` : ''}: AI generated a contextual draft for admin approval.`
           : 'Contact rule requires admin approval before sending.',
       detectedLanguage,
       intent,
       urgency,
       emotionalContext,
       shouldCallAi: true,
-      delaySeconds: contact.replyDelaySeconds || automation.defaultDelaySeconds,
+      delaySeconds: effectiveDelay,
       isSensitive: false,
       isAiIdentityQuery,
       isPromotionOptOut,
@@ -499,6 +541,10 @@ export function evaluateDecisionContext(input: DecisionInput): PreEvaluationPlan
       matchedLink,
       matchedProduct,
       scopedTrainingExamples,
+      flirtyModeActive,
+      flirtIntensity: effectiveFlirtIntensity,
+      isMediaCallRequest: flirtEvaluation.isMediaCallRequest,
+      flirtEvaluation,
     };
   }
 
@@ -511,7 +557,7 @@ export function evaluateDecisionContext(input: DecisionInput): PreEvaluationPlan
       ruleAction === 'ask_followup';
     return {
       action: ruleAction,
-      reason: `Applied contact-specific decision rule (${ruleAction}).`,
+      reason: `Applied contact-specific decision rule (${ruleAction})${flirtyModeActive ? ` with Flirty Mode (${effectiveFlirtIntensity}%)` : ''}.`,
       detectedLanguage,
       intent,
       urgency,
@@ -519,8 +565,10 @@ export function evaluateDecisionContext(input: DecisionInput): PreEvaluationPlan
       shouldCallAi: needsAi,
       delaySeconds:
         ruleAction === 'reply_delayed'
-          ? Math.max(contact.replyDelaySeconds, automation.defaultDelaySeconds, 5)
-          : 0,
+          ? Math.max(effectiveDelay, 5)
+          : flirtyModeActive
+            ? effectiveDelay
+            : 0,
       isSensitive: false,
       isAiIdentityQuery,
       isPromotionOptOut,
@@ -529,20 +577,23 @@ export function evaluateDecisionContext(input: DecisionInput): PreEvaluationPlan
       matchedLink,
       matchedProduct,
       scopedTrainingExamples,
+      flirtyModeActive,
+      flirtIntensity: effectiveFlirtIntensity,
+      isMediaCallRequest: flirtEvaluation.isMediaCallRequest,
+      flirtEvaluation,
     };
   }
 
   // 6. Autonomous decision
-  const delaySeconds = contact.replyDelaySeconds || automation.defaultDelaySeconds;
   return {
-    action: delaySeconds > 0 ? 'reply_delayed' : 'reply_immediately',
-    reason: `Autonomous Mode approved ${delaySeconds > 0 ? `${delaySeconds}s delayed` : 'immediate'} reply in ${detectedLanguage}.`,
+    action: effectiveDelay > 0 ? 'reply_delayed' : 'reply_immediately',
+    reason: `Autonomous Mode approved ${effectiveDelay > 0 ? `${effectiveDelay}s delayed` : 'immediate'} reply in ${detectedLanguage}${flirtyModeActive ? ` (Flirty Mode ON · ${effectiveFlirtIntensity}%)` : ''}.`,
     detectedLanguage,
     intent,
     urgency,
     emotionalContext,
     shouldCallAi: true,
-    delaySeconds,
+    delaySeconds: effectiveDelay,
     isSensitive: false,
     isAiIdentityQuery,
     isPromotionOptOut,
@@ -551,5 +602,9 @@ export function evaluateDecisionContext(input: DecisionInput): PreEvaluationPlan
     matchedLink,
     matchedProduct,
     scopedTrainingExamples,
+    flirtyModeActive,
+    flirtIntensity: effectiveFlirtIntensity,
+    isMediaCallRequest: flirtEvaluation.isMediaCallRequest,
+    flirtEvaluation,
   };
 }

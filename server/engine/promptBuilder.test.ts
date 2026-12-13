@@ -41,6 +41,10 @@ const baseContact: ContactRecord = {
   lastPromotedAt: null,
   notes: '',
   lastMessageAt: '2026-12-13T00:00:00.000Z',
+  flirtyModeEnabled: false,
+  flirtIntensity: 30,
+  flirtResponseDelaySeconds: 15,
+  flirtUpdatedAt: null,
 };
 
 const basePlan: PreEvaluationPlan = {
@@ -60,6 +64,18 @@ const basePlan: PreEvaluationPlan = {
   matchedLink: null,
   matchedProduct: null,
   scopedTrainingExamples: [],
+  flirtyModeActive: false,
+  flirtIntensity: 30,
+  isMediaCallRequest: false,
+  flirtEvaluation: {
+    nextIntensity: 30,
+    changed: false,
+    reason: 'Flirty Mode is OFF',
+    isReciprocalFlirt: false,
+    isDiscomfortOrBoundary: false,
+    isMinorRisk: false,
+    isMediaCallRequest: false,
+  },
 };
 
 test('getDefaultSakshiPersonality provides female Hinglish WhatsApp-style Sakshi persona', () => {
@@ -128,4 +144,35 @@ test('parseTrainingChatFallback extracts training rules and rename requests clea
   const renameTurn = parseTrainingChatFallback('Change your name to Ananya', 'Sakshi');
   assert.equal(renameTurn.suggestedName, 'Ananya');
   assert.match(renameTurn.assistantReply, /Ananya/);
+});
+
+test('buildAssistantSystemPrompt isolates Flirty Mode to enabled contacts and enforces media call honesty', () => {
+  const sakshi = getDefaultSakshiPersonality('2026-12-13T00:00:00.000Z');
+  const normalPrompt = buildAssistantSystemPrompt({
+    personality: sakshi,
+    automation: baseAutomation,
+    contact: baseContact,
+    memories: [],
+    plan: basePlan,
+    customInstructions: [],
+  });
+  assert.equal(normalPrompt.includes('PER-CONTACT FLIRTY MODE'), false);
+
+  const flirtyPrompt = buildAssistantSystemPrompt({
+    personality: sakshi,
+    automation: baseAutomation,
+    contact: { ...baseContact, flirtyModeEnabled: true, flirtIntensity: 70 },
+    memories: [],
+    plan: {
+      ...basePlan,
+      flirtyModeActive: true,
+      flirtIntensity: 70,
+      isMediaCallRequest: true,
+    },
+    customInstructions: [],
+  });
+  assert.match(flirtyPrompt, /PER-CONTACT FLIRTY MODE/);
+  assert.match(flirtyPrompt, /70%: ROMANTIC & BOLD/);
+  assert.match(flirtyPrompt, /VOICE\/VIDEO\/PHOTO REQUEST DETECTED/);
+  assert.match(flirtyPrompt, /NEVER fabricate personal photos/);
 });

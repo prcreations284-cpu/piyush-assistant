@@ -73,6 +73,10 @@ export interface ContactRecord {
   lastPromotedAt: string | null;
   notes: string;
   lastMessageAt: string;
+  flirtyModeEnabled: boolean;
+  flirtIntensity: number; // 30-100
+  flirtResponseDelaySeconds: number; // min 15
+  flirtUpdatedAt: string | null;
 }
 
 export interface MemoryItem {
