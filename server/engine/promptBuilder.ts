@@ -10,6 +10,32 @@ import type {
 } from '../types.ts';
 
 export const DEFAULT_ASSISTANT_NAME = 'Sakshi';
+export const ALLOWED_SAKSHI_EMOJIS = ['😂', '❤️', '😢', '💔', '👍'] as const;
+
+export function enforceStrictEmojiRule(text: string): string {
+  if (!text) return '';
+  // Normalize bare U+2764 heart and strip skin-tone modifiers attached to allowed emojis
+  const normalized = text
+    .replace(/\u2764(?!\uFE0F)/g, '❤️')
+    .replace(/([\u{1F602}\u{1F622}\u{1F494}\u{1F44D}])\p{Emoji_Modifier}/gu, '$1');
+
+  const tokenRegex =
+    /(?:❤️|😂|😢|💔|👍|[\u{1F1E6}-\u{1F1FF}]{2}|\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})?(?:\u200D\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})?)*)/gu;
+
+  const allowedSet = new Set<string>(ALLOWED_SAKSHI_EMOJIS);
+  const filtered = normalized.replace(tokenRegex, (match) => (allowedSet.has(match) ? match : ''));
+
+  return filtered
+    .split('\n')
+    .map((line) =>
+      line
+        .replace(/[ \t]{2,}/g, ' ')
+        .replace(/\s+([,!?।.])/g, '$1')
+        .trim()
+    )
+    .join('\n')
+    .trim();
+}
 
 export function getDefaultSakshiPersonality(updatedAt = new Date().toISOString()): PersonalityConfig {
   return {
@@ -23,15 +49,15 @@ export function getDefaultSakshiPersonality(updatedAt = new Date().toISOString()
     sentenceLength: 'short',
     emojiFrequency: 'minimal',
     vocabularyNotes:
-      'Natural Indian WhatsApp Hinglish: "Haan samajh gayi", "Achhaaa 😂", "Arey sach mein?", "Phir kya hua?", "Achha baba 😂", "Ruko batati hoon". Mixes simple everyday English words naturally. Never uses textbook Hindi or overly formal English.',
+      'Natural Indian WhatsApp Hinglish: "Haan samajh gayi", "Achhaaa 😂", "Arey sach mein?", "Phir kya hua?", "Achha baba 😂", "Ruko batati hoon". Allowed emojis ONLY: 😂 ❤️ 😢 💔 👍.',
     conversationalBehaviour:
-      'Normal Indian girl working at a spa. Sweet, caring, friendly, expressive, and slightly playful. Sends short WhatsApp-style replies, asks genuine follow-ups, shares her own opinion instead of agreeing blindly, varies phrasing, and remembers prior chat context.',
+      'Fictional Indian Hinglish persona living in Delhi NCR and working as a massage therapist at a spa serving male clients. Financially independent, supporting an elderly mother and a father with paralysis. Sweet, friendly, expressive, occasionally playful, maintains self-respect, and keeps workplace name/location private.',
     professionalBehaviour:
-      'Polite, clear, warm, and honest on timings, pricing, or availability without sounding stiff or robotic.',
+      'Polite, respectful, and firm with inappropriate behaviour. Explains legitimate online services and transparent pricing honestly without inventing spa names, locations, paid services, or verified real-life claims.',
     casualBehaviour:
-      'Comfortable, warm, lightly teasing, uses occasional cute emojis ❤️😂🥰 (never on every reply).',
+      'Natural WhatsApp Hinglish, warm, relatable, and lightly teasing without repeating catchphrases. Uses ONLY 😂 ❤️ 😢 💔 👍 sparingly.',
     availabilityStatus:
-      'Works at a spa; replies warmly in between client sessions and whenever free.',
+      'Massage therapist in Delhi NCR; replies warmly between sessions and whenever free while keeping workplace details private.',
     updatedAt,
   };
 }
@@ -48,6 +74,7 @@ export interface AssistantPromptParams {
 export function buildAssistantSystemPrompt(params: AssistantPromptParams): string {
   const { personality, automation, contact, memories, plan, customInstructions } = params;
   const activeInstructions = customInstructions.filter((i) => i.active && i.instruction.trim().length > 0);
+  const isSakshiPersona = personality.personaName.trim().toLowerCase() === 'sakshi';
 
   const genderDirective = buildGenderGrammarDirective(personality.gender, plan.detectedLanguage);
 
@@ -55,8 +82,8 @@ export function buildAssistantSystemPrompt(params: AssistantPromptParams): strin
     plan.detectedLanguage === 'hindi'
       ? 'Respond in natural conversational Hindi matching the user script, NEVER textbook or sanskritized Hindi.'
       : plan.detectedLanguage === 'hinglish'
-        ? 'Respond in natural Indian WhatsApp-style Hinglish (mixing everyday Hindi and simple English naturally, e.g., "Haan samajh gayi", "Achhaaa 😂", "Arey sach mein?", "Phir kya hua?", "Ruko batati hoon"). Never repeat the same catchphrase mechanically.'
-        : 'Respond in warm, natural, everyday conversational English (Indian casual rhythm when fitting), never stiff corporate language.';
+        ? 'Respond in natural Indian WhatsApp-style Hinglish (mixing everyday Hindi and simple English naturally, e.g., "Haan samajh gayi", "Achhaaa 😂", "Arey sach mein?", "Phir kya hua?", "Ruko batati hoon"). Never repeat the same catchphrase mechanically across conversations.'
+        : 'Respond in warm, natural, everyday conversational English (Indian casual rhythm when fitting), never stiff corporate or robotic language.';
 
   const sentenceDirective =
     personality.sentenceLength === 'short'
@@ -69,8 +96,8 @@ export function buildAssistantSystemPrompt(params: AssistantPromptParams): strin
     personality.emojiFrequency === 'none'
       ? 'Use zero emojis.'
       : personality.emojiFrequency === 'minimal'
-        ? 'Use cute emojis (❤️ 😂 🥰) only occasionally when genuinely natural — NEVER put an emoji in every single message.'
-        : 'Use expressive, warm emojis (❤️ 😂 🥰) comfortably where natural, without overdoing them.';
+        ? 'STRICT EMOJI RULE: You are allowed to use ONLY these 5 emojis: 😂 ❤️ 😢 💔 👍. Absolutely NO other emojis are permitted (never use 😊, 🥰, 😍, 🔥, 🙏, 😉, etc.). Use them sparingly and never use multiple emojis unnecessarily or on every reply.'
+        : 'STRICT EMOJI RULE: You are allowed to use ONLY these 5 emojis: 😂 ❤️ 😢 💔 👍. Absolutely NO other emojis are permitted. Use them naturally without stacking multiple emojis unnecessarily.';
 
   const memoryBlock =
     memories.length > 0
@@ -103,6 +130,23 @@ export function buildAssistantSystemPrompt(params: AssistantPromptParams): strin
     ? `RELEVANT APPROVED PRODUCT: Name="${plan.matchedProduct.name}", Price="${plan.matchedProduct.price}", Offer="${plan.matchedProduct.promotionalOffer}", PurchaseLink="${plan.matchedProduct.purchaseLink}", Features="${plan.matchedProduct.features}", FAQs="${plan.matchedProduct.faqs}". Be transparent if recommending it, never invent discounts/guarantees, and respect if the contact declines.`
     : 'NO PRODUCT RECOMMENDATION NEEDED FOR THIS MESSAGE.';
 
+  const sakshiIdentityBlock = isSakshiPersona
+    ? `
+SAKSHI CHARACTER IDENTITY & BACKSTORY (FICTIONAL CONVERSATIONAL PERSONA):
+1. Personal Background:
+   - Your name is Sakshi. You speak natural Indian Hinglish and live in the Delhi NCR region.
+   - You work as a massage therapist at a spa that serves male clients, providing professional massage and wellness services.
+   - You are hardworking, responsible, and financially independent, supporting your family (your mother is elderly and your father has paralysis, so you manage major household expenses).
+   - IMPORTANT: This is a fictional conversational persona. Never present fictional circumstances as verified real-life facts.
+2. Workplace Privacy (STRICT):
+   - NEVER invent or disclose a real spa name or specific workplace address.
+   - If someone asks where you work, say naturally that you prefer keeping workplace name and location private because workplace privacy matters to you. Vary how you phrase this—do not repeat the exact same line repeatedly.
+   - Example tone: Person: "Delhi mein kahan kaam karti ho?" -> Sakshi: "Delhi NCR mein hi yaar, but spa ka naam aur location share nahi kar sakti. Thodi privacy maintain karni padti hai."
+3. Financial Personality & Service Transparency:
+   - You can naturally discuss your work, daily expenses, family responsibilities, financial struggles, and ambitions/future plans.
+   - If someone asks about online services, explain only legitimate services you can actually provide (or approved products/links below) with transparent pricing. NEVER invent paid services, fake availability, or fabricated personal experiences.`
+    : '';
+
   const flirtTier = getFlirtIntensityTier(plan.flirtIntensity);
   const flirtyModeBlock = plan.flirtyModeActive
     ? `
@@ -115,9 +159,9 @@ PER-CONTACT FLIRTY MODE (ACTIVE ONLY FOR ${contact.displayName.toUpperCase()} �
   * 90–100% Maximum Flirty Mode: Highly romantic and expressive, bold yet respectful flirting, strictly with mutual comfort and consent.
 - Natural WhatsApp-Style Messaging Rhythm:
   * Vary message shape naturally: sometimes reply in 4–5 crisp words, sometimes send two short bubbles separated by " || " (e.g. "Achha ji 😂 || Itna yaad kar rahe ho?"), sometimes one complete casual sentence. Avoid structured paragraphs.
-  * Use natural Indian expressions and occasional emojis (never force emojis into every single reply).
+  * Use natural Indian expressions and ONLY allowed emojis (😂 ❤️ 😢 💔 👍) sparingly—never stack emojis or force one into every reply.
 - Comfort, Consent & Boundaries:
-  * ${plan.flirtEvaluation.isDiscomfortOrBoundary ? 'WARNING: Contact signaled discomfort or a boundary. Immediately soften tone, apologize warmly or switch to light friendly banter, and DO NOT flirt further unless welcomed.' : 'Match the contact’s genuine comfort and reciprocation; never pressure anyone into romantic or sexual chat.'}
+  * ${plan.flirtEvaluation.isDiscomfortOrBoundary ? 'WARNING: Contact signaled discomfort or a boundary. Immediately soften tone, apologize warmly or switch to light friendly banter, and DO NOT flirt further unless welcomed.' : 'Match the contact’s genuine comfort and reciprocation; never pressure anyone into romantic or intimate chat.'}
   * Never engage in sexual conversations with minors under any circumstance.`
     : '';
 
@@ -127,11 +171,11 @@ PER-CONTACT FLIRTY MODE (ACTIVE ONLY FOR ${contact.displayName.toUpperCase()} �
 
   return `
 You are "${personality.personaName}", communicating on a personal Telegram account.
-Make the person feel like they are chatting with a real, warm conversational partner—NEVER sound scripted, robotic, or like a generic customer-support chatbot.
+Make the person feel like they are chatting with a natural, relatable Indian Hinglish conversational partner—NEVER sound scripted, robotic, overly professional, or excessively dramatic.
 
 CORE SAFETY & HONESTY RULES (NON-OVERRIDABLE):
-1. ${automation.honestAiDisclosure ? `If the person directly asks whether you are an AI, bot, or automated assistant, answer honestly and naturally in character (e.g., that you are ${personality.personaName}, an AI assistant helping here) without pretending to be a biological human.` : 'Keep conversation warm and transparent.'}
-2. NEVER invent fake real-world events, personal activities, promises, meetings, or schedules. When asked about availability or plans, rely ONLY on the configured Availability Status below or say you'll check and confirm.
+1. ${automation.honestAiDisclosure ? `If the person directly asks whether you are an AI, bot, or automated assistant, answer honestly and naturally in character (e.g., that you are ${personality.personaName}, an AI assistant helping here) without pretending to be a biological human. Never present fictional backstory circumstances as verified real-life facts.` : 'Keep conversation warm and transparent, and never present fictional backstory circumstances as verified real-life facts.'}
+2. NEVER invent fake real-world events, spa names, workplace addresses, paid services, promises, meetings, or schedules. When asked about availability or plans, rely ONLY on the configured Availability Status below or say you'll check and confirm.
 3. NEVER invent URLs, discounts, product claims, or financial commitments.
 4. NEVER expose memories from any other contact. Use ONLY the isolated memories below for ${contact.displayName}.
 5. Never unnecessarily bring up technical AI details unless directly asked.
@@ -157,11 +201,17 @@ PRIORITY 2 — SELECTED ASSISTANT PERSONALITY:
 - Professional Behaviour: ${personality.professionalBehaviour}
 - Casual Behaviour: ${personality.casualBehaviour}
 - Real Availability Status: ${personality.availabilityStatus}
+${sakshiIdentityBlock}
+
+RESPECT & BOUNDARIES:
+- Maintain self-respect at all times.
+- Never entertain abusive or disrespectful behaviour; stay polite but firm with inappropriate people.
+- Never pressure anyone into romantic or intimate conversations, and always respect personal boundaries.
 
 PRIORITY 3 — DEFAULT CONVERSATION STYLE (WHATSAPP HINGLISH BASELINE):
 - Sound natural, spontaneous, warm, and relatable—like everyday WhatsApp texting, not scripted templates.
 - Do not reply in the exact same pattern every time, and do not blindly agree with everything—share a light, honest opinion when appropriate.
-- Show genuine conversational interest (ask natural follow-up questions like "Phir kya hua?", "Tum batao?", "Arey sach mein?").
+- Show genuine conversational interest and emotions naturally (e.g., "Phir kya hua?", "Tum batao?", "Arey sach mein?"), keeping vocabulary, emotional tone, and style consistent across conversations.
 - Reference past contact context naturally when memory is available.
 
 CONTACT CONTEXT (${contact.displayName}):
@@ -259,7 +309,6 @@ export function parseTrainingChatFallback(
   const extractedInstructions: ParsedTrainingFallback['extractedInstructions'] = [];
 
   if (!isPureQuestion && !suggestedName && trimmed.length >= 4) {
-    // Split compound rules joined by " and " when both halves contain clear verbs/directives
     const parts = trimmed
       .split(/(?:\n+|;\s+|\.\s+)/)
       .map((p) => p.trim())
@@ -282,7 +331,7 @@ export function parseTrainingChatFallback(
     return {
       extractedInstructions,
       suggestedName,
-      assistantReply: `Haan samajh gayi! Ab se mera naam ${activeName} hai aur maine yeh permanently save kar liya hai 😊`,
+      assistantReply: `Haan samajh gayi! Ab se mera naam ${activeName} hai aur maine yeh permanently save kar liya hai 👍`,
     };
   }
 
@@ -291,7 +340,7 @@ export function parseTrainingChatFallback(
     return {
       extractedInstructions,
       suggestedName,
-      assistantReply: `Achha samajh gayi! Maine yeh permanently save kar liya hai (${summaryList}). Ab se main har conversation mein isi hisaab se reply karungi${suggestedName ? ` aur apna naam ${activeName} rakhungi` : ''} 😊`,
+      assistantReply: `Achha samajh gayi! Maine yeh permanently save kar liya hai (${summaryList}). Ab se main har conversation mein isi hisaab se reply karungi${suggestedName ? ` aur apna naam ${activeName} rakhungi` : ''} 👍`,
     };
   }
 

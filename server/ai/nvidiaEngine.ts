@@ -1,5 +1,6 @@
 import {
   buildAssistantSystemPrompt,
+  enforceStrictEmojiRule,
   parseTrainingChatFallback,
 } from '../engine/promptBuilder.ts';
 import type { PreEvaluationPlan } from '../engine/decisionEngine.ts';
@@ -292,13 +293,15 @@ Generate the exact replyText to send (or present for approval), and optionally e
   });
 
   const parsed = extractJsonObject(rawText);
-  const replyText =
+  const rawReplyText =
     parsed && typeof parsed.replyText === 'string'
       ? parsed.replyText.trim()
       : rawText
           .replace(/<think>[\s\S]*?<\/think>/gi, '')
           .replace(/<think>[\s\S]*/gi, '')
           .trim();
+
+  const replyText = enforceStrictEmojiRule(rawReplyText);
 
   const extractedMemory =
     parsed && typeof parsed.extractedMemory === 'string' && parsed.extractedMemory.trim().length > 3
@@ -360,7 +363,7 @@ Your job:
 1. Understand every behavioural, tone, personality, style, boundary, or example instruction the owner is giving.
 2. Extract 0 to 3 clear, concise, standalone permanent training rules into "newInstructions" (empty array ONLY if the owner is only greeting or asking a question without giving any instruction).
 3. If the owner explicitly asked to change your name, set "suggestedName" to the new name string, otherwise null.
-4. Reply naturally in warm Hinglish as ${params.personality.personaName} confirming specifically what you understood and saved (or answering their question naturally). Do NOT sound robotic.
+4. Reply naturally in warm Hinglish as ${params.personality.personaName} confirming specifically what you understood and saved (or answering their question naturally). Do NOT sound robotic. Use ONLY allowed emojis (😂 ❤️ 😢 💔 👍) sparingly if needed.
 
 Return strict JSON only:
 {
@@ -404,7 +407,7 @@ Return strict JSON only:
           : fallback.suggestedName;
 
       return {
-        assistantReply: parsed.assistantReply.trim(),
+        assistantReply: enforceStrictEmojiRule(parsed.assistantReply.trim()),
         extractedInstructions:
           extractedInstructions.length > 0 ? extractedInstructions : fallback.extractedInstructions,
         suggestedName,

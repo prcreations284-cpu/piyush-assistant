@@ -340,12 +340,26 @@ function seedInitialData(): void {
       now
     );
   } else {
-    // Upgrade legacy untouched default starter persona to Sakshi
-    const existingP = db.prepare('SELECT persona_name, gender FROM personality_config WHERE id = 1').get() as
-      | { persona_name: string; gender: string }
+    // Upgrade legacy untouched default starter persona or prior Sakshi defaults to latest identity rules
+    const existingP = db
+      .prepare('SELECT persona_name, gender, conversational_behaviour, casual_behaviour FROM personality_config WHERE id = 1')
+      .get() as
+      | {
+          persona_name: string;
+          gender: string;
+          conversational_behaviour: string;
+          casual_behaviour: string;
+        }
       | undefined;
     const instrCount = db.prepare('SELECT COUNT(*) as count FROM training_instructions').get() as { count: number };
-    if (existingP && existingP.persona_name === 'Aarav Mehta' && existingP.gender === 'male' && instrCount.count === 0) {
+    const isLegacyStarter =
+      existingP && existingP.persona_name === 'Aarav Mehta' && existingP.gender === 'male' && instrCount.count === 0;
+    const isPriorSakshiDefault =
+      existingP &&
+      existingP.persona_name === 'Sakshi' &&
+      (existingP.casual_behaviour.includes('🥰') ||
+        existingP.conversational_behaviour.startsWith('Normal Indian girl working at a spa.'));
+    if (isLegacyStarter || isPriorSakshiDefault) {
       updatePersonalityConfig(sakshi);
     }
   }
@@ -357,9 +371,13 @@ function seedInitialData(): void {
       VALUES (?, 'assistant', ?, '[]', ?)
     `).run(
       `tc-${crypto.randomUUID().slice(0, 8)}`,
-      'Hi! Main Sakshi hoon 😊 Mujhse bilkul normal ChatGPT ki tarah baat karke batao mujhe kaise baat karni chahiye — jaise "Be more funny and playful", "Don\'t entertain disrespectful people", ya "Use natural Hinglish". Jo bhi bologe main permanently yaad rakhungi!',
+      'Hi! Main Sakshi hoon 👍 Mujhse bilkul normal ChatGPT ki tarah baat karke batao mujhe kaise baat karni chahiye — jaise "Be more funny and playful", "Don\'t entertain disrespectful people", ya "Use natural Hinglish". Jo bhi bologe main permanently yaad rakhungi!',
       now
     );
+  } else {
+    db.prepare(
+      `UPDATE training_chat_messages SET content = REPLACE(content, 'Main Sakshi hoon 😊', 'Main Sakshi hoon 👍') WHERE role = 'assistant'`
+    ).run();
   }
 
   try {

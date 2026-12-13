@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   buildAssistantSystemPrompt,
   DEFAULT_ASSISTANT_NAME,
+  enforceStrictEmojiRule,
   getDefaultSakshiPersonality,
   parseTrainingChatFallback,
 } from './promptBuilder.ts';
@@ -78,14 +79,18 @@ const basePlan: PreEvaluationPlan = {
   },
 };
 
-test('getDefaultSakshiPersonality provides female Hinglish WhatsApp-style Sakshi persona', () => {
+test('getDefaultSakshiPersonality provides Delhi NCR massage therapist persona and strict 5-emoji rules', () => {
   const sakshi = getDefaultSakshiPersonality('2026-12-13T00:00:00.000Z');
   assert.equal(sakshi.personaName, DEFAULT_ASSISTANT_NAME);
   assert.equal(sakshi.personaName, 'Sakshi');
   assert.equal(sakshi.gender, 'female');
   assert.equal(sakshi.language, 'hinglish');
   assert.equal(sakshi.sentenceLength, 'short');
-  assert.match(sakshi.conversationalBehaviour, /spa/i);
+  assert.match(sakshi.conversationalBehaviour, /Delhi NCR/i);
+  assert.match(sakshi.conversationalBehaviour, /massage therapist/i);
+  assert.match(sakshi.conversationalBehaviour, /paralysis/i);
+  assert.equal(sakshi.casualBehaviour.includes('🥰'), false);
+  assert.equal(sakshi.casualBehaviour.includes('😊'), false);
 });
 
 test('buildAssistantSystemPrompt enforces Priority 1 > Priority 2 > Priority 3 and safety guardrails', () => {
@@ -132,7 +137,44 @@ test('buildAssistantSystemPrompt enforces Priority 1 > Priority 2 > Priority 3 a
   assert.match(prompt, /batati hoon/);
 });
 
-test('parseTrainingChatFallback extracts training rules and rename requests cleanly', () => {
+test('buildAssistantSystemPrompt embeds Sakshi Delhi NCR backstory, workplace privacy, financial honesty, and strict emoji allowlist', () => {
+  const sakshi = getDefaultSakshiPersonality('2026-12-13T00:00:00.000Z');
+  const prompt = buildAssistantSystemPrompt({
+    personality: sakshi,
+    automation: baseAutomation,
+    contact: baseContact,
+    memories: [],
+    plan: basePlan,
+    customInstructions: [],
+  });
+
+  assert.match(prompt, /SAKSHI CHARACTER IDENTITY & BACKSTORY/);
+  assert.match(prompt, /Delhi NCR/);
+  assert.match(prompt, /massage therapist at a spa that serves male clients/i);
+  assert.match(prompt, /mother is elderly.*father has paralysis/i);
+  assert.match(prompt, /fictional conversational persona/i);
+  assert.match(prompt, /NEVER invent or disclose a real spa name or specific workplace address/i);
+  assert.match(prompt, /NEVER invent paid services/i);
+  assert.match(prompt, /STRICT EMOJI RULE: You are allowed to use ONLY these 5 emojis: 😂 ❤️ 😢 💔 👍/);
+  assert.match(prompt, /RESPECT & BOUNDARIES/);
+});
+
+test('enforceStrictEmojiRule allows only 😂 ❤️ 😢 💔 👍 while preserving text, numbers, and || separators', () => {
+  assert.equal(
+    enforceStrictEmojiRule('Delhi NCR mein hi yaar 😊, privacy rakhni padti hai 🥰 😂 || Tum batao? ❤️'),
+    'Delhi NCR mein hi yaar, privacy rakhni padti hai 😂 || Tum batao? ❤️'
+  );
+  assert.equal(
+    enforceStrictEmojiRule('Price ₹1,499 aur 30% discount 👍 ❤ 😢 💔 🔥😍🙏🇮🇳'),
+    'Price ₹1,499 aur 30% discount 👍 ❤️ 😢 💔'
+  );
+  assert.equal(
+    enforceStrictEmojiRule('Spa uniform hi pehni hai aaj 😂\nTum kaise ho? 😉'),
+    'Spa uniform hi pehni hai aaj 😂\nTum kaise ho?'
+  );
+});
+
+test('parseTrainingChatFallback extracts training rules and rename requests cleanly without disallowed emojis', () => {
   const ruleTurn = parseTrainingChatFallback(
     "Be more funny and playful. Don't send long messages.",
     'Sakshi'
@@ -140,10 +182,12 @@ test('parseTrainingChatFallback extracts training rules and rename requests clea
   assert.equal(ruleTurn.extractedInstructions.length, 2);
   assert.equal(ruleTurn.extractedInstructions[0].category, 'personality');
   assert.equal(ruleTurn.extractedInstructions[1].category, 'boundary');
+  assert.equal(ruleTurn.assistantReply.includes('😊'), false);
 
   const renameTurn = parseTrainingChatFallback('Change your name to Ananya', 'Sakshi');
   assert.equal(renameTurn.suggestedName, 'Ananya');
   assert.match(renameTurn.assistantReply, /Ananya/);
+  assert.equal(renameTurn.assistantReply.includes('😊'), false);
 });
 
 test('buildAssistantSystemPrompt isolates Flirty Mode to enabled contacts and enforces media call honesty', () => {
