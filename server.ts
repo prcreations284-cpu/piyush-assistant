@@ -49,10 +49,12 @@ initDatabase();
 
 const app = express();
 app.set('trust proxy', 1);
+const isStartScript = process.env.npm_lifecycle_event === 'start';
 const isProductionRuntime =
   process.env.NODE_ENV === 'production' ||
   process.env.RENDER === 'true' ||
-  Boolean(process.env.RENDER_EXTERNAL_URL);
+  Boolean(process.env.RENDER_EXTERNAL_URL) ||
+  isStartScript;
 const PORT = isProductionRuntime ? Number(process.env.PORT) || 3000 : 3000;
 
 app.use(express.json({ limit: '8mb' }));
@@ -1063,9 +1065,10 @@ async function startServer() {
   const distIndexPath = path.resolve(distPath, 'index.html');
   const hasDistBuild = fs.existsSync(distIndexPath);
   const isRender = process.env.RENDER === 'true' || Boolean(process.env.RENDER_EXTERNAL_URL);
-  const isStartScript = process.env.npm_lifecycle_event === 'start';
   const useProductionAssets =
-    process.env.NODE_ENV === 'production' || ((isRender || isStartScript) && hasDistBuild);
+    process.env.NODE_ENV === 'production' ||
+    isRender ||
+    (isStartScript && hasDistBuild);
 
   if (!useProductionAssets) {
     const { createServer: createViteServer } = await import('vite');
@@ -1091,10 +1094,39 @@ async function startServer() {
     console.error('Unhandled async rejection:', reason);
   });
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Personal AI server running on http://0.0.0.0:${PORT}`);
     mtprotoService.restoreSessionOnBoot().catch(() => {});
   });
+
+  server.on('error', (err) => {
+    console.error('Server listen error:', err);
+    process.exit(1);
+  });
+
+  let shuttingDown = false;
+  const gracefulShutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`Received ${signal}, shutting down gracefully...`);
+    const forceTimer = setTimeout(() => {
+      process.exit(0);
+    }, 5000);
+    if (typeof forceTimer.unref === 'function') {
+      forceTimer.unref();
+    }
+    Promise.resolve()
+      .then(() => mtprotoService.shutdown())
+      .finally(() => {
+        server.close(() => {
+          clearTimeout(forceTimer);
+          process.exit(0);
+        });
+      });
+  };
+
+  process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+  process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 }
 
 startServer();

@@ -2,7 +2,7 @@ services:
   - type: web
     name: personal-ai-telegram
     runtime: node
-    plan: starter
+    plan: free
     buildCommand: npm install --include=dev && npm run build
     startCommand: NODE_ENV=production node server.ts
     healthCheckPath: /api/health

@@ -62,7 +62,10 @@ function getEncryptionKey(): Buffer {
   const keyFile = path.resolve(DATA_DIR, '.session.key');
   if (fs.existsSync(keyFile)) {
     const raw = fs.readFileSync(keyFile, 'utf8').trim();
-    return Buffer.from(raw, 'hex');
+    const buf = Buffer.from(raw, 'hex');
+    if (buf.length === 32) {
+      return buf;
+    }
   }
   const generated = crypto.randomBytes(32);
   fs.writeFileSync(keyFile, generated.toString('hex'), { mode: 0o600 });
@@ -81,17 +84,21 @@ export function encryptSecret(plainText: string): string {
 
 export function decryptSecret(cipherText: string): string {
   if (!cipherText) return '';
-  const parts = cipherText.split(':');
-  if (parts.length !== 3) return '';
-  const [ivHex, tagHex, dataHex] = parts;
-  const key = getEncryptionKey();
-  const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(ivHex, 'hex'));
-  decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
-  const decrypted = Buffer.concat([
-    decipher.update(Buffer.from(dataHex, 'hex')),
-    decipher.final(),
-  ]);
-  return decrypted.toString('utf8');
+  try {
+    const parts = cipherText.split(':');
+    if (parts.length !== 3) return '';
+    const [ivHex, tagHex, dataHex] = parts;
+    const key = getEncryptionKey();
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(ivHex, 'hex'));
+    decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
+    const decrypted = Buffer.concat([
+      decipher.update(Buffer.from(dataHex, 'hex')),
+      decipher.final(),
+    ]);
+    return decrypted.toString('utf8');
+  } catch {
+    return '';
+  }
 }
 
 export function initDatabase(): void {
@@ -682,7 +689,40 @@ export function updatePersonalityConfig(patch: Partial<PersonalityConfig>): Pers
 }
 
 export function getAutomationConfig(): AutomationConfig {
-  const row = db.prepare('SELECT * FROM automation_config WHERE id = 1').get() as Record<string, unknown>;
+  const row = db.prepare('SELECT * FROM automation_config WHERE id = 1').get() as
+    | Record<string, unknown>
+    | undefined;
+  const envDefaultModel = (process.env.NVIDIA_MODEL || '').trim() || 'meta/llama-3.1-8b-instruct';
+  const envDefaultBaseUrl =
+    (process.env.NVIDIA_BASE_URL || '').trim() || 'https://integrate.api.nvidia.com/v1';
+
+  if (!row) {
+    const now = new Date().toISOString();
+    db.prepare(`
+      INSERT OR IGNORE INTO automation_config (
+        id, operating_mode, emergency_stopped, default_delay_seconds, quiet_hours_enabled,
+        quiet_hours_start, quiet_hours_end, honest_ai_disclosure, sensitive_topic_pause,
+        max_replies_per_hour, active_ai_model, ollama_base_url, updated_at
+      ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run('assisted', 0, 8, 1, '23:00', '07:30', 1, 1, 30, envDefaultModel, envDefaultBaseUrl, now);
+
+    return {
+      id: 1,
+      operatingMode: 'assisted',
+      emergencyStopped: false,
+      defaultDelaySeconds: 8,
+      quietHoursEnabled: true,
+      quietHoursStart: '23:00',
+      quietHoursEnd: '07:30',
+      honestAiDisclosure: true,
+      sensitiveTopicPause: true,
+      maxRepliesPerHour: 30,
+      activeAiModel: envDefaultModel,
+      aiBaseUrl: envDefaultBaseUrl,
+      updatedAt: now,
+    };
+  }
+
   return {
     id: Number(row.id),
     operatingMode: row.operating_mode as AutomationConfig['operatingMode'],
@@ -853,16 +893,41 @@ export function listProducts(): ProductItem[] {
   }));
 }
 
+function safeJsonArray<T>(raw: unknown, fallback: T[]): T[] {
+  try {
+    const parsed = JSON.parse(String(raw || ''));
+    return Array.isArray(parsed) ? (parsed as T[]) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
 export function getWeeklyPromotionSettings(): WeeklyPromotionSettings {
-  const row = db.prepare('SELECT * FROM weekly_promotion_settings WHERE id = 1').get() as Record<string, unknown>;
+  const row = db.prepare('SELECT * FROM weekly_promotion_settings WHERE id = 1').get() as
+    | Record<string, unknown>
+    | undefined;
+  if (!row) {
+    const now = new Date().toISOString();
+    return {
+      id: 1,
+      enabled: false,
+      frequency: 'once_per_week',
+      preferredDay: 'Wednesday',
+      preferredTime: '11:00',
+      selectedProductIds: [],
+      eligibleCategories: [],
+      promotionMessageTemplate: '',
+      updatedAt: now,
+    };
+  }
   return {
     id: Number(row.id),
     enabled: Boolean(row.enabled),
     frequency: row.frequency as WeeklyPromotionSettings['frequency'],
     preferredDay: String(row.preferred_day),
     preferredTime: String(row.preferred_time),
-    selectedProductIds: JSON.parse(String(row.selected_product_ids)),
-    eligibleCategories: JSON.parse(String(row.eligible_categories)),
+    selectedProductIds: safeJsonArray<string>(row.selected_product_ids, []),
+    eligibleCategories: safeJsonArray(row.eligible_categories, []),
     promotionMessageTemplate: String(row.promotion_message_template),
     updatedAt: String(row.updated_at),
   };
