@@ -11,10 +11,12 @@ services:
         value: "22.23.5"
       - key: NODE_ENV
         value: production
-      - key: OLLAMA_BASE_URL
-        value: https://ollama.com
-      - key: OLLAMA_API_KEY
+      - key: NVIDIA_BASE_URL
+        value: https://integrate.api.nvidia.com/v1
+      - key: NVIDIA_API_KEY
         sync: false
+      - key: NVIDIA_MODEL
+        value: meta/llama-3.1-8b-instruct
       - key: SESSION_ENCRYPTION_KEY
         generateValue: true
       - key: DATA_DIR

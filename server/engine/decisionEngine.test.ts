@@ -49,8 +49,8 @@ const baseAutomation: AutomationConfig = {
   honestAiDisclosure: true,
   sensitiveTopicPause: true,
   maxRepliesPerHour: 30,
-  activeAiModel: 'glm-5.3-flash',
-  ollamaBaseUrl: 'https://ollama.com',
+  activeAiModel: 'meta/llama-3.1-8b-instruct',
+  aiBaseUrl: 'https://integrate.api.nvidia.com/v1',
   updatedAt: '2026-12-01T00:00:00.000Z',
 };
 

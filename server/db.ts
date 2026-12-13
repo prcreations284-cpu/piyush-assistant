@@ -122,7 +122,7 @@ export function initDatabase(): void {
       sensitive_topic_pause INTEGER NOT NULL,
       max_replies_per_hour INTEGER NOT NULL,
       active_ai_model TEXT NOT NULL,
-      ollama_base_url TEXT NOT NULL DEFAULT 'https://ollama.com',
+      ollama_base_url TEXT NOT NULL DEFAULT 'https://integrate.api.nvidia.com/v1',
       updated_at TEXT NOT NULL
     );
 
@@ -134,7 +134,8 @@ export function initDatabase(): void {
       phone_masked TEXT,
       account_display_name TEXT,
       account_username TEXT,
-      last_connected_at TEXT
+      last_connected_at TEXT,
+      manual_disconnected INTEGER NOT NULL DEFAULT 0
     );
 
     CREATE TABLE IF NOT EXISTS contacts (
@@ -304,12 +305,24 @@ function seedInitialData(): void {
   }
 
   try {
-    db.exec("ALTER TABLE automation_config ADD COLUMN ollama_base_url TEXT NOT NULL DEFAULT 'https://ollama.com'");
+    db.exec("ALTER TABLE automation_config ADD COLUMN ollama_base_url TEXT NOT NULL DEFAULT 'https://integrate.api.nvidia.com/v1'");
   } catch {
     // Column already exists
   }
-  db.exec("UPDATE automation_config SET active_ai_model = 'glm-5.3-flash' WHERE active_ai_model LIKE 'gemini%' OR active_ai_model = 'llama3.1:8b'");
-  db.exec("UPDATE automation_config SET ollama_base_url = 'https://ollama.com' WHERE ollama_base_url = 'http://127.0.0.1:11434'");
+  try {
+    db.exec("ALTER TABLE telegram_session ADD COLUMN manual_disconnected INTEGER NOT NULL DEFAULT 0");
+  } catch {
+    // Column already exists
+  }
+  const envDefaultModel = (process.env.NVIDIA_MODEL || '').trim() || 'meta/llama-3.1-8b-instruct';
+  const envDefaultBaseUrl = (process.env.NVIDIA_BASE_URL || '').trim() || 'https://integrate.api.nvidia.com/v1';
+
+  db.prepare(
+    "UPDATE automation_config SET active_ai_model = ? WHERE active_ai_model LIKE 'gemini%' OR active_ai_model = 'llama3.1:8b' OR active_ai_model = 'glm-5.3-flash'"
+  ).run(envDefaultModel);
+  db.prepare(
+    "UPDATE automation_config SET ollama_base_url = ? WHERE ollama_base_url = 'http://127.0.0.1:11434' OR ollama_base_url = 'https://ollama.com'"
+  ).run(envDefaultBaseUrl);
 
   const hasAutomation = db.prepare('SELECT COUNT(*) as count FROM automation_config').get() as { count: number };
   if (hasAutomation.count === 0) {
@@ -319,7 +332,7 @@ function seedInitialData(): void {
         quiet_hours_start, quiet_hours_end, honest_ai_disclosure, sensitive_topic_pause,
         max_replies_per_hour, active_ai_model, ollama_base_url, updated_at
       ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run('assisted', 0, 8, 1, '23:00', '07:30', 1, 1, 30, 'glm-5.3-flash', 'https://ollama.com', now);
+    `).run('assisted', 0, 8, 1, '23:00', '07:30', 1, 1, 30, envDefaultModel, envDefaultBaseUrl, now);
   }
 
   const hasSession = db.prepare('SELECT COUNT(*) as count FROM telegram_session').get() as { count: number };
@@ -606,8 +619,8 @@ export function getAutomationConfig(): AutomationConfig {
     honestAiDisclosure: Boolean(row.honest_ai_disclosure),
     sensitiveTopicPause: Boolean(row.sensitive_topic_pause),
     maxRepliesPerHour: Number(row.max_replies_per_hour),
-    activeAiModel: String(row.active_ai_model),
-    ollamaBaseUrl: String(row.ollama_base_url || 'https://ollama.com'),
+    activeAiModel: (process.env.NVIDIA_MODEL || '').trim() || String(row.active_ai_model),
+    aiBaseUrl: (process.env.NVIDIA_BASE_URL || '').trim() || String(row.ollama_base_url || 'https://integrate.api.nvidia.com/v1'),
     updatedAt: String(row.updated_at),
   };
 }
@@ -638,7 +651,7 @@ export function updateAutomationConfig(patch: Partial<AutomationConfig>): Automa
     next.sensitiveTopicPause ? 1 : 0,
     next.maxRepliesPerHour,
     next.activeAiModel,
-    next.ollamaBaseUrl,
+    next.aiBaseUrl,
     next.updatedAt
   );
   return next;

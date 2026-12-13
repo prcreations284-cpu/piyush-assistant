@@ -12,6 +12,9 @@ type IncomingMessageHandler = (payload: {
   telegramMessageId: number;
 }) => Promise<void>;
 
+const WATCHDOG_INTERVAL_MS = 15_000;
+const KEEPALIVE_INTERVAL_MS = 45_000;
+
 class MtprotoService {
   private client: TelegramClient | null = null;
   private authStep: TelegramAccountStatus['authStep'] = 'disconnected';
@@ -21,6 +24,10 @@ class MtprotoService {
   private pendingPhoneCodeHash: string | null = null;
   private lastError: string | null = null;
   private onIncomingHandler: IncomingMessageHandler | null = null;
+  private manualDisconnect = false;
+  private reconnectInFlight: Promise<boolean> | null = null;
+  private watchdogTimer: ReturnType<typeof setInterval> | null = null;
+  private lastKeepaliveAt = 0;
 
   public registerIncomingHandler(handler: IncomingMessageHandler): void {
     this.onIncomingHandler = handler;
@@ -32,14 +39,179 @@ class MtprotoService {
     return `${phone.slice(0, 4)}****${phone.slice(-3)}`;
   }
 
+  private readStoredSession(): {
+    sessionStr: string;
+    apiId: number;
+    apiHash: string;
+    manualDisconnected: boolean;
+  } | null {
+    const row = db.prepare('SELECT * FROM telegram_session WHERE id = 1').get() as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) return null;
+    const encSession = String(row.session_string_enc || '');
+    const encApiId = String(row.api_id_enc || '');
+    const encApiHash = String(row.api_hash_enc || '');
+    if (!encSession || !encApiId || !encApiHash) return null;
+
+    const sessionStr = decryptSecret(encSession);
+    const apiId = Number(decryptSecret(encApiId));
+    const apiHash = decryptSecret(encApiHash);
+    if (!sessionStr || !apiId || !apiHash) return null;
+
+    return {
+      sessionStr,
+      apiId,
+      apiHash,
+      manualDisconnected: Boolean(row.manual_disconnected),
+    };
+  }
+
+  private buildPersistentClient(sessionStr: string, apiId: number, apiHash: string): TelegramClient {
+    return new TelegramClient(new StringSession(sessionStr), apiId, apiHash, {
+      connectionRetries: Infinity,
+      reconnectRetries: Infinity,
+      autoReconnect: true,
+      retryDelay: 2500,
+      requestRetries: 5,
+    });
+  }
+
+  private isSessionRevokedError(err: unknown): boolean {
+    const msg = String((err as Error)?.message || err || '');
+    return (
+      msg.includes('AUTH_KEY_UNREGISTERED') ||
+      msg.includes('SESSION_REVOKED') ||
+      msg.includes('USER_DEACTIVATED') ||
+      msg.includes('AUTH_KEY_DUPLICATED')
+    );
+  }
+
+  private startWatchdog(): void {
+    if (this.watchdogTimer) return;
+    this.watchdogTimer = setInterval(() => {
+      this.maintainConnection().catch(() => {});
+    }, WATCHDOG_INTERVAL_MS);
+    if (typeof this.watchdogTimer.unref === 'function') {
+      this.watchdogTimer.unref();
+    }
+  }
+
+  private stopWatchdog(): void {
+    if (this.watchdogTimer) {
+      clearInterval(this.watchdogTimer);
+      this.watchdogTimer = null;
+    }
+  }
+
+  private async maintainConnection(): Promise<void> {
+    if (this.manualDisconnect) return;
+    if (this.authStep === 'awaiting_code' || this.authStep === 'awaiting_password') return;
+
+    const stored = this.readStoredSession();
+    if (!stored) return;
+
+    if (!this.client || !this.client.connected || this.authStep !== 'connected') {
+      await this.ensureConnected();
+      return;
+    }
+
+    const now = Date.now();
+    if (now - this.lastKeepaliveAt >= KEEPALIVE_INTERVAL_MS) {
+      this.lastKeepaliveAt = now;
+      try {
+        await this.client.invoke(new Api.updates.GetState());
+        this.lastError = null;
+      } catch (err) {
+        if (this.isSessionRevokedError(err)) {
+          this.lastError = 'Telegram revoked this session from your device. Please reconnect.';
+          await this.disconnect(true);
+          return;
+        }
+        // Trigger immediate reconnect on failed keepalive without dropping session
+        await this.ensureConnected();
+      }
+    }
+  }
+
+  public async ensureConnected(): Promise<boolean> {
+    if (this.manualDisconnect) return false;
+    if (this.authStep === 'awaiting_code' || this.authStep === 'awaiting_password') return false;
+    if (this.client?.connected && this.authStep === 'connected') return true;
+    if (this.reconnectInFlight) return this.reconnectInFlight;
+
+    this.reconnectInFlight = (async () => {
+      try {
+        const stored = this.readStoredSession();
+        if (!stored) return false;
+
+        if (this.client) {
+          try {
+            if (!this.client.connected) {
+              await this.client.connect();
+            }
+            if (this.client.connected && (await this.client.isUserAuthorized())) {
+              this.authStep = 'connected';
+              this.lastError = null;
+              this.lastKeepaliveAt = Date.now();
+              return true;
+            }
+          } catch (err) {
+            if (this.isSessionRevokedError(err)) {
+              this.lastError = 'Telegram revoked this session from your device. Please reconnect.';
+              await this.disconnect(true);
+              return false;
+            }
+          }
+          await this.client.destroy().catch(() => {});
+          this.client = null;
+        }
+
+        const client = this.buildPersistentClient(stored.sessionStr, stored.apiId, stored.apiHash);
+        await client.connect();
+        const authorized = await client.isUserAuthorized();
+        if (!authorized) {
+          await client.destroy().catch(() => {});
+          this.lastError = 'Telegram session is no longer authorized. Please reconnect.';
+          return false;
+        }
+
+        this.client = client;
+        this.authStep = 'connected';
+        this.lastError = null;
+        this.lastKeepaliveAt = Date.now();
+        this.attachEventListener(client);
+        this.startWatchdog();
+        return true;
+      } catch (err) {
+        if (this.isSessionRevokedError(err)) {
+          this.lastError = 'Telegram revoked this session from your device. Please reconnect.';
+          await this.disconnect(true);
+          return false;
+        }
+        this.lastError = `Reconnecting MTProto: ${(err as Error).message}`;
+        return false;
+      } finally {
+        this.reconnectInFlight = null;
+      }
+    })();
+
+    return this.reconnectInFlight;
+  }
+
   public getStatus(): TelegramAccountStatus {
     const row = db.prepare('SELECT * FROM telegram_session WHERE id = 1').get() as Record<string, unknown>;
     const hasSession = Boolean(row.session_string_enc && String(row.session_string_enc).length > 0);
-    const connected = Boolean(this.client?.connected && this.authStep === 'connected');
+    const liveConnected = Boolean(this.client?.connected && this.authStep === 'connected');
+
+    if (hasSession && !this.manualDisconnect && !liveConnected && this.authStep !== 'awaiting_code' && this.authStep !== 'awaiting_password') {
+      this.startWatchdog();
+      this.ensureConnected().catch(() => {});
+    }
 
     return {
-      connected,
-      authStep: connected ? 'connected' : this.authStep,
+      connected: liveConnected,
+      authStep: liveConnected ? 'connected' : this.authStep,
       phoneMasked: row.phone_masked ? String(row.phone_masked) : this.maskPhone(this.pendingPhone),
       accountDisplayName: row.account_display_name ? String(row.account_display_name) : null,
       accountUsername: row.account_username ? String(row.account_username) : null,
@@ -79,35 +251,42 @@ class MtprotoService {
   }
 
   public async restoreSessionOnBoot(): Promise<void> {
-    try {
-      const row = db.prepare('SELECT * FROM telegram_session WHERE id = 1').get() as Record<string, unknown>;
-      const encSession = String(row.session_string_enc || '');
-      const encApiId = String(row.api_id_enc || '');
-      const encApiHash = String(row.api_hash_enc || '');
-      if (!encSession || !encApiId || !encApiHash) return;
-
-      const sessionStr = decryptSecret(encSession);
-      const apiId = Number(decryptSecret(encApiId));
-      const apiHash = decryptSecret(encApiHash);
-      if (!sessionStr || !apiId || !apiHash) return;
-
-      const client = new TelegramClient(new StringSession(sessionStr), apiId, apiHash, {
-        connectionRetries: 3,
-      });
-      await client.connect();
-      const authorized = await client.isUserAuthorized();
-      if (authorized) {
-        this.client = client;
-        this.authStep = 'connected';
-        this.attachEventListener(client);
-        logActivity('telegram', 'info', 'Restored encrypted MTProto personal Telegram session on startup.');
-      } else {
-        await client.disconnect();
-      }
-    } catch (err) {
-      this.lastError = (err as Error).message;
-      logActivity('telegram', 'warning', `Could not restore stored MTProto session: ${(err as Error).message}`);
+    const stored = this.readStoredSession();
+    if (!stored) return;
+    if (stored.manualDisconnected) {
+      this.manualDisconnect = true;
+      return;
     }
+
+    this.manualDisconnect = false;
+    this.startWatchdog();
+    const ok = await this.ensureConnected();
+    if (ok) {
+      logActivity('telegram', 'info', 'Restored encrypted MTProto personal Telegram session on startup.');
+    } else {
+      logActivity(
+        'telegram',
+        'warning',
+        `Initial MTProto restore waiting to reconnect: ${this.lastError || 'retrying automatically'}`
+      );
+    }
+  }
+
+  public async reconnectSavedSession(): Promise<TelegramAccountStatus> {
+    const stored = this.readStoredSession();
+    if (!stored) {
+      throw new Error('No saved Telegram session found. Sign in with your phone number first.');
+    }
+    this.manualDisconnect = false;
+    this.lastError = null;
+    db.prepare('UPDATE telegram_session SET manual_disconnected = 0 WHERE id = 1').run();
+    this.startWatchdog();
+    const ok = await this.ensureConnected();
+    if (!ok) {
+      throw new Error(this.lastError || 'Could not reconnect saved Telegram session.');
+    }
+    logActivity('telegram', 'info', 'Reconnected saved personal Telegram MTProto session.');
+    return this.getStatus();
   }
 
   public async startPhoneAuth(apiIdRaw: string, apiHash: string, phoneNumber: string): Promise<TelegramAccountStatus> {
@@ -116,15 +295,14 @@ class MtprotoService {
       throw new Error('Valid Telegram API ID, API Hash, and international phone number (e.g. +91...) are required.');
     }
 
+    this.manualDisconnect = false;
     this.lastError = null;
     if (this.client) {
-      await this.client.disconnect().catch(() => {});
+      await this.client.destroy().catch(() => {});
       this.client = null;
     }
 
-    const client = new TelegramClient(new StringSession(''), apiId, apiHash.trim(), {
-      connectionRetries: 3,
-    });
+    const client = this.buildPersistentClient('', apiId, apiHash.trim());
 
     await client.connect();
     const result = await client.sendCode(
@@ -203,7 +381,7 @@ class MtprotoService {
     db.prepare(`
       UPDATE telegram_session SET
         api_id_enc = ?, api_hash_enc = ?, session_string_enc = ?,
-        phone_masked = ?, account_display_name = ?, account_username = ?, last_connected_at = ?
+        phone_masked = ?, account_display_name = ?, account_username = ?, last_connected_at = ?, manual_disconnected = 0
       WHERE id = 1
     `).run(
       encryptSecret(String(this.pendingApiId)),
@@ -215,9 +393,12 @@ class MtprotoService {
       now
     );
 
+    this.manualDisconnect = false;
     this.authStep = 'connected';
     this.pendingPhoneCodeHash = null;
+    this.lastKeepaliveAt = Date.now();
     this.attachEventListener(this.client);
+    this.startWatchdog();
     logActivity('telegram', 'info', `Connected personal Telegram account (${displayName}) via MTProto.`);
     return this.getStatus();
   }
@@ -227,8 +408,10 @@ class MtprotoService {
     text: string,
     replyToMessageId?: number
   ): Promise<boolean> {
+    if (this.manualDisconnect) return false;
     if (!this.client || !this.client.connected || this.authStep !== 'connected') {
-      return false;
+      const reconnected = await this.ensureConnected();
+      if (!reconnected || !this.client) return false;
     }
     const peer = telegramUserId.startsWith('tg_') ? telegramUserId.slice(3) : telegramUserId;
     await this.client.sendMessage(peer, {
@@ -239,11 +422,14 @@ class MtprotoService {
   }
 
   public async disconnect(revokeSession = true): Promise<TelegramAccountStatus> {
+    this.manualDisconnect = true;
+    this.stopWatchdog();
+
     if (this.client) {
       if (revokeSession && this.authStep === 'connected') {
         await this.client.invoke(new Api.auth.LogOut()).catch(() => {});
       }
-      await this.client.disconnect().catch(() => {});
+      await this.client.destroy().catch(() => {});
       this.client = null;
     }
 
@@ -251,11 +437,12 @@ class MtprotoService {
       db.prepare(`
         UPDATE telegram_session SET
           api_id_enc = '', api_hash_enc = '', session_string_enc = '',
-          phone_masked = NULL, account_display_name = NULL, account_username = NULL, last_connected_at = NULL
+          phone_masked = NULL, account_display_name = NULL, account_username = NULL, last_connected_at = NULL, manual_disconnected = 1
         WHERE id = 1
       `).run();
       logActivity('security', 'warning', 'Personal Telegram MTProto session revoked and wiped from encrypted storage.');
     } else {
+      db.prepare('UPDATE telegram_session SET manual_disconnected = 1 WHERE id = 1').run();
       logActivity('telegram', 'info', 'Disconnected Telegram MTProto client.');
     }
 

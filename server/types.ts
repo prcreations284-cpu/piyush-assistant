@@ -53,7 +53,7 @@ export interface AutomationConfig {
   sensitiveTopicPause: boolean;
   maxRepliesPerHour: number;
   activeAiModel: string;
-  ollamaBaseUrl: string;
+  aiBaseUrl: string;
   updatedAt: string;
 }
 

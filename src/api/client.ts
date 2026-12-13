@@ -146,6 +146,10 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ password }),
     }),
+  reconnectTelegram: () =>
+    request<TelegramAccountStatus>('/api/telegram/reconnect', {
+      method: 'POST',
+    }),
   disconnectTelegram: (revokeSession = true) =>
     request<TelegramAccountStatus>('/api/telegram/disconnect', {
       method: 'POST',
@@ -201,14 +205,14 @@ export const api = {
       suggestedPairs: Array<{ inputText: string; preferredReply: string }>;
     }>('/api/training/analyze', { method: 'POST', body: formData }, () => {
       throw new Error(
-        'Server-side Ollama AI analysis requires the Node.js backend running (npm start).'
+        'Server-side NVIDIA NIM analysis requires the Node.js backend running (npm start).'
       );
     }),
-  getOllamaModels: () =>
+  getAiModels: () =>
     request<{ reachable: boolean; baseUrl: string; models: string[]; error?: string }>(
-      '/api/ollama/models',
+      '/api/ai/models',
       undefined,
-      () => ({ reachable: false, baseUrl: 'https://ollama.com', models: [] })
+      () => ({ reachable: false, baseUrl: 'https://integrate.api.nvidia.com/v1', models: [] })
     ),
 
   getContacts: () =>
@@ -566,7 +570,7 @@ export const api = {
       },
       () => {
         throw new Error(
-          'Live Ollama AI evaluation requires the Node.js backend running (npm start).'
+          'Live NVIDIA NIM evaluation requires the Node.js backend running (npm start).'
         );
       }
     ),

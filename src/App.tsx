@@ -32,6 +32,12 @@ export default function App() {
 
   React.useEffect(() => {
     loadDashboard();
+    const timer = window.setInterval(() => {
+      if (!isStaticPreviewMode()) {
+        loadDashboard();
+      }
+    }, 15_000);
+    return () => window.clearInterval(timer);
   }, [loadDashboard]);
 
   const handleStopAutomation = async () => {
@@ -106,7 +112,7 @@ export default function App() {
           <div className="mx-auto max-w-7xl space-y-6">
             {isStaticPreviewMode() && (
               <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
-                Static frontend preview detected (backend server not running at <span className="font-mono">/api</span>). Dashboard settings are persisted locally in your browser; live Telegram MTProto and server-side Ollama AI require running the Node.js server (<span className="font-mono">npm start</span>).
+                Static frontend preview detected (backend server not running at <span className="font-mono">/api</span>). Dashboard settings are persisted locally in your browser; live Telegram MTProto and server-side NVIDIA NIM require running the Node.js server (<span className="font-mono">npm start</span>).
               </div>
             )}
             {section === 'overview' && (

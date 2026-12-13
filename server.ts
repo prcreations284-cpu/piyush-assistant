@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import multer from 'multer';
-import { analyzeTrainingMaterial, generatePersonalAiReply, listOllamaModels } from './server/ai/ollamaEngine.ts';
+import { analyzeTrainingMaterial, generatePersonalAiReply, listNvidiaModels } from './server/ai/nvidiaEngine.ts';
 import {
   db,
   getAutomationConfig,
@@ -251,7 +251,7 @@ async function processIncomingMessagePipeline(params: {
       );
     } catch (err) {
       aiError = (err as Error).message;
-      logActivity('ai_decision', 'alert', `Ollama AI evaluation failed: ${aiError}`, contact.id);
+      logActivity('ai_decision', 'alert', `NVIDIA NIM evaluation failed: ${aiError}`, contact.id);
     }
   } else {
     logActivity('ai_decision', 'info', `Decision Engine: ${plan.action} for ${contact.displayName} — ${plan.reason}`, contact.id);
@@ -440,6 +440,15 @@ app.post('/api/telegram/auth/verify-password', async (req, res) => {
   }
 });
 
+app.post('/api/telegram/reconnect', async (_req, res) => {
+  try {
+    const status = await mtprotoService.reconnectSavedSession();
+    res.json(status);
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message });
+  }
+});
+
 app.post('/api/telegram/disconnect', async (req, res) => {
   try {
     const revoke = req.body?.revokeSession !== false;
@@ -506,8 +515,9 @@ app.post('/api/training/analyze', upload.single('screenshot'), async (req, res) 
     const analysis = await analyzeTrainingMaterial({
       rawText,
       imageBase64,
+      imageMimeType,
       modelName: automation.activeAiModel,
-      baseUrl: automation.ollamaBaseUrl,
+      baseUrl: automation.aiBaseUrl,
     });
     res.json(analysis);
   } catch (err) {
@@ -515,9 +525,9 @@ app.post('/api/training/analyze', upload.single('screenshot'), async (req, res) 
   }
 });
 
-app.get('/api/ollama/models', async (_req, res) => {
+app.get('/api/ai/models', async (_req, res) => {
   const automation = getAutomationConfig();
-  const status = await listOllamaModels(automation.ollamaBaseUrl);
+  const status = await listNvidiaModels(automation.aiBaseUrl);
   res.json(status);
 });
 

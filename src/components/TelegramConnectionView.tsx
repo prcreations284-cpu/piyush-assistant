@@ -1,5 +1,5 @@
 import React from 'react';
-import { AlertTriangle, CheckCircle2, KeyRound, Lock, LogOut, Phone, Shield } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, KeyRound, Lock, LogOut, Phone, RefreshCw, Shield } from 'lucide-react';
 import { api } from '../api/client';
 import type { TelegramAccountStatus } from '../types';
 
@@ -66,6 +66,21 @@ export const TelegramConnectionView: React.FC<TelegramConnectionViewProps> = ({
       const next = await api.verifyTelegramPassword(password);
       onStatusChange(next);
       setInfo('Personal Telegram account connected and encrypted session saved.');
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleReconnect = async () => {
+    setError(null);
+    setInfo(null);
+    setLoading(true);
+    try {
+      const next = await api.reconnectTelegram();
+      onStatusChange(next);
+      setInfo('Saved Telegram MTProto session reconnected.');
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -225,8 +240,38 @@ export const TelegramConnectionView: React.FC<TelegramConnectionViewProps> = ({
               </button>
             </form>
           ) : (
-            <form onSubmit={handleStartAuth} className="mt-6 space-y-4">
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div className="mt-6 space-y-5">
+              {status.sessionStoredEncrypted && (
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 text-xs text-blue-900">
+                  <div>
+                    <div className="font-semibold">Encrypted MTProto Session Saved ({status.phoneMasked || 'Personal Account'})</div>
+                    <div className="mt-0.5 text-blue-800">
+                      Your session is stored securely. Click Reconnect to resume without re-entering an OTP, or wipe it below.
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={loading}
+                      onClick={handleReconnect}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 font-medium text-white hover:bg-blue-700 disabled:opacity-50 whitespace-nowrap"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      <span>{loading ? 'Reconnecting...' : 'Reconnect Saved Session'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={loading}
+                      onClick={() => handleDisconnect(true)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-white px-3 py-1.5 font-medium text-red-700 hover:bg-red-50 disabled:opacity-50 whitespace-nowrap"
+                    >
+                      <span>Revoke</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+              <form onSubmit={handleStartAuth} className="space-y-4">
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <div>
                   <label htmlFor="tg-api-id" className="block text-xs font-medium text-slate-700">
                     Telegram App API ID
@@ -289,7 +334,8 @@ export const TelegramConnectionView: React.FC<TelegramConnectionViewProps> = ({
                   <span>{loading ? 'Sending Code...' : 'Request Telegram Login Code'}</span>
                 </button>
               </div>
-            </form>
+              </form>
+            </div>
           )}
         </section>
       </div>
