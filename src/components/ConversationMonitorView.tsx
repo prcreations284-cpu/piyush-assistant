@@ -13,6 +13,7 @@ interface ConversationMonitorViewProps {
   contacts: ContactRecord[];
   selectedContactId: string;
   onSelectContact: (contactId: string) => void;
+  assistantName: string;
   automation: AutomationConfig;
   onAutomationChange: (next: AutomationConfig) => void;
   onRefreshAll: () => Promise<void>;
@@ -22,6 +23,7 @@ export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = (
   contacts,
   selectedContactId,
   onSelectContact,
+  assistantName,
   automation,
   onAutomationChange,
   onRefreshAll,
@@ -404,7 +406,7 @@ export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = (
                               ? activeContact.displayName
                               : msg.sender === 'owner'
                                 ? 'You (Manual)'
-                                : 'Personal AI'}
+                                : assistantName}
                           </span>
                           <span aria-hidden="true">·</span>
                           <span className="font-mono tabular-nums">

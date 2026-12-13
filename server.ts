@@ -4,9 +4,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import multer from 'multer';
-import { analyzeTrainingMaterial, generatePersonalAiReply, listNvidiaModels } from './server/ai/nvidiaEngine.ts';
 import {
+  analyzeTrainingMaterial,
+  generatePersonalAiReply,
+  listNvidiaModels,
+  runConversationalTrainingTurn,
+} from './server/ai/nvidiaEngine.ts';
+import {
+  addTrainingChatMessage,
+  addTrainingInstruction,
+  clearTrainingChatMessages,
   db,
+  deleteTrainingInstruction,
   getAutomationConfig,
   getContactById,
   getPersonalityConfig,
@@ -20,21 +29,31 @@ import {
   listMessages,
   listProducts,
   listPromotionHistory,
+  listTrainingChatMessages,
   listTrainingExamples,
+  listTrainingInstructions,
   listVoiceClips,
   logActivity,
+  resetPersonalityToDefault,
+  resetTrainingInstructions,
+  restoreDefaultAssistantName,
   updateAutomationConfig,
   updatePersonalityConfig,
+  updateTrainingInstruction,
 } from './server/db.ts';
 import { evaluateDecisionContext } from './server/engine/decisionEngine.ts';
 import { mtprotoService } from './server/telegram/mtprotoService.ts';
-import type { DecisionEvaluationResult, MessageRecord } from './server/types.ts';
+import type { DecisionEvaluationResult, MessageRecord, TrainingInstruction } from './server/types.ts';
 
 initDatabase();
 
 const app = express();
 app.set('trust proxy', 1);
-const PORT = Number(process.env.PORT) || 3000;
+const isProductionRuntime =
+  process.env.NODE_ENV === 'production' ||
+  process.env.RENDER === 'true' ||
+  Boolean(process.env.RENDER_EXTERNAL_URL);
+const PORT = isProductionRuntime ? Number(process.env.PORT) || 3000 : 3000;
 
 app.use(express.json({ limit: '8mb' }));
 
@@ -171,6 +190,7 @@ async function processIncomingMessagePipeline(params: {
 
   if (plan.shouldCallAi) {
     try {
+      const trainingInstructions = listTrainingInstructions();
       const generated = await generatePersonalAiReply({
         incomingText: params.incomingText,
         contact,
@@ -179,6 +199,7 @@ async function processIncomingMessagePipeline(params: {
         memories,
         recentMessages: [...recentMessages, incomingMsg],
         plan,
+        trainingInstructions,
       });
       proposedReply = generated.replyText;
 
@@ -359,6 +380,7 @@ app.get('/api/dashboard', (_req, res) => {
       .all(),
     activityLogs: listActivityLogs(25),
     contacts,
+    trainingInstructionsCount: listTrainingInstructions().filter((i) => i.active).length,
   });
 });
 
@@ -400,9 +422,146 @@ app.get('/api/personality', (_req, res) => {
 });
 
 app.put('/api/personality', (req, res) => {
-  const updated = updatePersonalityConfig(req.body);
+  const patch = { ...req.body };
+  if (typeof patch.personaName === 'string') {
+    const cleanName = patch.personaName.trim();
+    if (!cleanName) {
+      return res.status(400).json({ error: 'Assistant name cannot be empty.' });
+    }
+    patch.personaName = cleanName;
+  }
+  const updated = updatePersonalityConfig(patch);
   logActivity('training', 'info', `Personality updated: ${updated.personaName} (${updated.gender}, ${updated.language}).`);
   res.json(updated);
+});
+
+app.post('/api/personality/reset', (_req, res) => {
+  const updated = resetPersonalityToDefault();
+  logActivity('training', 'info', `Personality reset to default (${updated.personaName}).`);
+  res.json(updated);
+});
+
+app.post('/api/personality/restore-name', (_req, res) => {
+  const updated = restoreDefaultAssistantName();
+  logActivity('training', 'info', `Assistant name restored to default (${updated.personaName}).`);
+  res.json(updated);
+});
+
+// ChatGPT-style "Train Your Assistant" Conversational Training & Instructions
+app.get('/api/training-assistant', (_req, res) => {
+  res.json({
+    chatMessages: listTrainingChatMessages(),
+    instructions: listTrainingInstructions(),
+    personality: getPersonalityConfig(),
+  });
+});
+
+app.post('/api/training-assistant/chat', async (req, res) => {
+  try {
+    const message = String(req.body?.message || '').trim();
+    if (!message) {
+      return res.status(400).json({ error: 'Please type a training message or instruction.' });
+    }
+
+    let personality = getPersonalityConfig();
+    const automation = getAutomationConfig();
+    const existingInstructions = listTrainingInstructions();
+    const history = listTrainingChatMessages();
+
+    const userMsg = addTrainingChatMessage('user', message, []);
+    const turn = await runConversationalTrainingTurn({
+      userMessage: message,
+      history,
+      personality,
+      existingInstructions,
+      automation,
+    });
+
+    const createdIds: string[] = [];
+    for (const item of turn.extractedInstructions) {
+      const created = addTrainingInstruction(item.instruction, item.category, userMsg.id);
+      createdIds.push(created.id);
+    }
+
+    if (createdIds.length > 0) {
+      db.prepare('UPDATE training_chat_messages SET extracted_instruction_ids = ? WHERE id = ?').run(
+        JSON.stringify(createdIds),
+        userMsg.id
+      );
+    }
+
+    if (turn.suggestedName && turn.suggestedName !== personality.personaName) {
+      personality = updatePersonalityConfig({ personaName: turn.suggestedName });
+      logActivity('training', 'info', `Renamed assistant via training chat to ${personality.personaName}.`);
+    }
+
+    addTrainingChatMessage('assistant', turn.assistantReply, createdIds);
+    if (createdIds.length > 0) {
+      logActivity(
+        'training',
+        'info',
+        `Saved ${createdIds.length} custom training instruction(s) from Train Your Assistant chat.`
+      );
+    }
+
+    res.json({
+      chatMessages: listTrainingChatMessages(),
+      instructions: listTrainingInstructions(),
+      personality,
+      engineUsed: turn.engineUsed,
+    });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+app.post('/api/training-assistant/instructions', (req, res) => {
+  const instruction = String(req.body?.instruction || '').trim();
+  const category = (req.body?.category || 'behaviour') as TrainingInstruction['category'];
+  if (!instruction) {
+    return res.status(400).json({ error: 'Instruction text is required.' });
+  }
+  addTrainingInstruction(instruction, category, null);
+  logActivity('training', 'info', 'Added manual custom training instruction.');
+  res.status(201).json(listTrainingInstructions());
+});
+
+app.put('/api/training-assistant/instructions/:id', (req, res) => {
+  const updated = updateTrainingInstruction(req.params.id, {
+    instruction: typeof req.body?.instruction === 'string' ? req.body.instruction : undefined,
+    category: req.body?.category,
+    active: typeof req.body?.active === 'boolean' ? req.body.active : undefined,
+  });
+  if (!updated) {
+    return res.status(404).json({ error: 'Training instruction not found.' });
+  }
+  logActivity('training', 'info', `Updated training instruction (${updated.id}).`);
+  res.json(listTrainingInstructions());
+});
+
+app.delete('/api/training-assistant/instructions/:id', (req, res) => {
+  deleteTrainingInstruction(req.params.id);
+  logActivity('training', 'info', `Deleted training instruction (${req.params.id}).`);
+  res.json(listTrainingInstructions());
+});
+
+app.post('/api/training-assistant/reset', (req, res) => {
+  const clearInstructions = req.body?.clearInstructions !== false;
+  const clearChat = req.body?.clearChat !== false;
+  const personality = getPersonalityConfig();
+
+  if (clearInstructions) {
+    resetTrainingInstructions();
+  }
+  if (clearChat) {
+    clearTrainingChatMessages(personality.personaName);
+  }
+  logActivity('training', 'info', 'Reset conversational training instructions/session.');
+  res.json({
+    chatMessages: listTrainingChatMessages(),
+    instructions: listTrainingInstructions(),
+    personality,
+  });
 });
 
 // Telegram MTProto Authentication & Session Control

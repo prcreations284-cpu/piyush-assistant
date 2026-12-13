@@ -30,16 +30,14 @@ export const VoiceAndLinksView: React.FC = () => {
   const [voiceSearch, setVoiceSearch] = React.useState('');
   const [voiceCategoryFilter, setVoiceCategoryFilter] = React.useState<string>('All');
 
-  // Voice Upload State
   const [vLabel, setVLabel] = React.useState('');
   const [vCategory, setVCategory] = React.useState<VoiceClip['category']>('Greetings');
   const [vTags, setVTags] = React.useState('');
   const [vTranscript, setVTranscript] = React.useState('');
-  const [vGender, setVGender] = React.useState<PersonaGender | 'any'>('male');
+  const [vGender, setVGender] = React.useState<PersonaGender | 'any'>('female');
   const [vLanguage, setVLanguage] = React.useState<LanguagePreference>('hinglish');
   const [vFile, setVFile] = React.useState<File | null>(null);
 
-  // Link Form State
   const [lTitle, setLTitle] = React.useState('');
   const [lCategory, setLCategory] = React.useState<LinkResource['category']>('Website');
   const [lUrl, setLUrl] = React.useState('');
@@ -99,20 +97,23 @@ export const VoiceAndLinksView: React.FC = () => {
   return (
     <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
       {/* Voice Library */}
-      <section className="rounded-xl border border-slate-200 bg-white p-6 space-y-5 xl:col-span-6">
-        <div className="border-b border-slate-200 pb-4">
-          <h2 className="text-base font-semibold text-slate-900">
+      <section className="rounded-xl border border-slate-200 bg-white p-6 space-y-5 xl:col-span-6 dark:border-slate-800 dark:bg-slate-900">
+        <div className="border-b border-slate-200 pb-4 dark:border-slate-800">
+          <h2 className="text-base font-semibold text-slate-900 dark:text-white">
             Pre-Recorded Voice Library ({voices.length})
           </h2>
-          <p className="mt-1 text-xs text-slate-500">
+          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
             Upload your own audio recordings (.ogg, .mp3, .wav). The AI selects a matching recording only when contextually relevant and never claims an old clip was freshly recorded.
           </p>
         </div>
 
-        <form onSubmit={handleUploadVoice} className="space-y-3 rounded-lg border border-slate-200 bg-slate-50 p-4">
+        <form
+          onSubmit={handleUploadVoice}
+          className="space-y-3 rounded-lg border border-slate-200 bg-slate-50 p-4 dark:border-slate-800 dark:bg-slate-950"
+        >
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
-              <label htmlFor="v-label" className="block text-xs font-medium text-slate-700">
+              <label htmlFor="v-label" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
                 Clip Label
               </label>
               <input
@@ -122,18 +123,18 @@ export const VoiceAndLinksView: React.FC = () => {
                 value={vLabel}
                 onChange={(e) => setVLabel(e.target.value)}
                 placeholder="e.g. Morning Greeting"
-                className="mt-1 w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs"
+                className="mt-1 w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900 dark:text-white"
               />
             </div>
             <div>
-              <label htmlFor="v-category" className="block text-xs font-medium text-slate-700">
+              <label htmlFor="v-category" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
                 Category
               </label>
               <select
                 id="v-category"
                 value={vCategory}
                 onChange={(e) => setVCategory(e.target.value as VoiceClip['category'])}
-                className="mt-1 w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs"
+                className="mt-1 w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900 dark:text-white"
               >
                 {VOICE_CATEGORIES.map((c) => (
                   <option key={c} value={c}>
@@ -146,14 +147,14 @@ export const VoiceAndLinksView: React.FC = () => {
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
-              <label htmlFor="v-gender" className="block text-xs font-medium text-slate-700">
+              <label htmlFor="v-gender" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
                 Persona Match
               </label>
               <select
                 id="v-gender"
                 value={vGender}
                 onChange={(e) => setVGender(e.target.value as PersonaGender | 'any')}
-                className="mt-1 w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs"
+                className="mt-1 w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900 dark:text-white"
               >
                 <option value="male">Male</option>
                 <option value="female">Female</option>
@@ -161,14 +162,14 @@ export const VoiceAndLinksView: React.FC = () => {
               </select>
             </div>
             <div>
-              <label htmlFor="v-lang" className="block text-xs font-medium text-slate-700">
+              <label htmlFor="v-lang" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
                 Language
               </label>
               <select
                 id="v-lang"
                 value={vLanguage}
                 onChange={(e) => setVLanguage(e.target.value as LanguagePreference)}
-                className="mt-1 w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs"
+                className="mt-1 w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900 dark:text-white"
               >
                 <option value="hinglish">Hinglish</option>
                 <option value="hindi">Hindi</option>
@@ -178,7 +179,7 @@ export const VoiceAndLinksView: React.FC = () => {
           </div>
 
           <div>
-            <label htmlFor="v-tags" className="block text-xs font-medium text-slate-700">
+            <label htmlFor="v-tags" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
               Situational Trigger Keywords (Comma-separated)
             </label>
             <input
@@ -187,12 +188,12 @@ export const VoiceAndLinksView: React.FC = () => {
               value={vTags}
               onChange={(e) => setVTags(e.target.value)}
               placeholder="e.g. hi, hello, namaste, morning"
-              className="mt-1 w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs"
+              className="mt-1 w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900 dark:text-white"
             />
           </div>
 
           <div>
-            <label htmlFor="v-transcript" className="block text-xs font-medium text-slate-700">
+            <label htmlFor="v-transcript" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
               Transcript / Spoken Words
             </label>
             <input
@@ -202,12 +203,12 @@ export const VoiceAndLinksView: React.FC = () => {
               value={vTranscript}
               onChange={(e) => setVTranscript(e.target.value)}
               placeholder="Exact words spoken in the recording"
-              className="mt-1 w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs"
+              className="mt-1 w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900 dark:text-white"
             />
           </div>
 
           <div>
-            <label htmlFor="v-file" className="block text-xs font-medium text-slate-700">
+            <label htmlFor="v-file" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
               Audio File (.ogg, .mp3, .wav, .m4a)
             </label>
             <input
@@ -215,7 +216,7 @@ export const VoiceAndLinksView: React.FC = () => {
               type="file"
               accept="audio/*"
               onChange={(e) => setVFile(e.target.files?.[0] || null)}
-              className="mt-1 block w-full text-xs text-slate-600 file:mr-3 file:rounded-md file:border file:border-slate-200 file:bg-white file:px-3 file:py-1 file:text-xs file:font-medium"
+              className="mt-1 block w-full text-xs text-slate-600 dark:text-slate-400 file:mr-3 file:rounded-md file:border file:border-slate-200 file:bg-white file:px-3 file:py-1 file:text-xs file:font-medium dark:file:border-slate-700 dark:file:bg-slate-800 dark:file:text-slate-200"
             />
           </div>
 
@@ -234,13 +235,13 @@ export const VoiceAndLinksView: React.FC = () => {
             placeholder="Search voice clips..."
             value={voiceSearch}
             onChange={(e) => setVoiceSearch(e.target.value)}
-            className="flex-1 rounded-lg border border-slate-300 px-3 py-1.5 text-xs"
+            className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-white"
           />
           <select
             aria-label="Filter voice clips by category"
             value={voiceCategoryFilter}
             onChange={(e) => setVoiceCategoryFilter(e.target.value)}
-            className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs"
+            className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-white"
           >
             <option value="All">All Categories</option>
             {VOICE_CATEGORIES.map((c) => (
@@ -251,13 +252,13 @@ export const VoiceAndLinksView: React.FC = () => {
           </select>
         </div>
 
-        <div className="divide-y divide-slate-200">
+        <div className="divide-y divide-slate-200 dark:divide-slate-800">
           {filteredVoices.map((clip) => (
             <div key={clip.id} className="py-3.5 space-y-2">
               <div className="flex items-start justify-between gap-3">
                 <div>
-                  <div className="text-sm font-medium text-slate-900">{clip.label}</div>
-                  <div className="text-xs text-slate-500">
+                  <div className="text-sm font-medium text-slate-900 dark:text-white">{clip.label}</div>
+                  <div className="text-xs text-slate-500 dark:text-slate-400">
                     {clip.category} · <span className="capitalize">{clip.language}</span> · {clip.genderMatch} ·{' '}
                     <span className="font-mono tabular-nums">{clip.durationSeconds}s</span>
                   </div>
@@ -266,16 +267,16 @@ export const VoiceAndLinksView: React.FC = () => {
                   type="button"
                   aria-label={`Delete voice clip ${clip.label}`}
                   onClick={() => api.deleteVoice(clip.id).then(setVoices)}
-                  className="rounded-md p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600"
+                  className="rounded-md p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                 </button>
               </div>
-              <p className="text-xs text-slate-700">&ldquo;{clip.transcript}&rdquo;</p>
+              <p className="text-xs text-slate-700 dark:text-slate-300">&ldquo;{clip.transcript}&rdquo;</p>
               {clip.fileUrl ? (
                 <audio controls src={clip.fileUrl} className="h-8 w-full" />
               ) : (
-                <div className="text-xs text-amber-700">
+                <div className="text-xs text-amber-700 dark:text-amber-400">
                   No audio file attached yet — upload an .ogg/.mp3 file to enable Telegram voice playback.
                 </div>
               )}
@@ -285,20 +286,23 @@ export const VoiceAndLinksView: React.FC = () => {
       </section>
 
       {/* Smart Link Library */}
-      <section className="rounded-xl border border-slate-200 bg-white p-6 space-y-5 xl:col-span-6">
-        <div className="border-b border-slate-200 pb-4">
-          <h2 className="text-base font-semibold text-slate-900">
+      <section className="rounded-xl border border-slate-200 bg-white p-6 space-y-5 xl:col-span-6 dark:border-slate-800 dark:bg-slate-900">
+        <div className="border-b border-slate-200 pb-4 dark:border-slate-800">
+          <h2 className="text-base font-semibold text-slate-900 dark:text-white">
             Smart Approved Link Library ({links.length})
           </h2>
-          <p className="mt-1 text-xs text-slate-500">
+          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
             Only pre-approved URLs stored here can be shared contextually by NVIDIA NIM. Unapproved or invented links are strictly blocked.
           </p>
         </div>
 
-        <form onSubmit={handleAddLink} className="space-y-3 rounded-lg border border-slate-200 bg-slate-50 p-4">
+        <form
+          onSubmit={handleAddLink}
+          className="space-y-3 rounded-lg border border-slate-200 bg-slate-50 p-4 dark:border-slate-800 dark:bg-slate-950"
+        >
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
-              <label htmlFor="l-title" className="block text-xs font-medium text-slate-700">
+              <label htmlFor="l-title" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
                 Resource Title
               </label>
               <input
@@ -308,18 +312,18 @@ export const VoiceAndLinksView: React.FC = () => {
                 value={lTitle}
                 onChange={(e) => setLTitle(e.target.value)}
                 placeholder="e.g. Instagram Profile"
-                className="mt-1 w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs"
+                className="mt-1 w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900 dark:text-white"
               />
             </div>
             <div>
-              <label htmlFor="l-cat" className="block text-xs font-medium text-slate-700">
+              <label htmlFor="l-cat" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
                 Category
               </label>
               <select
                 id="l-cat"
                 value={lCategory}
                 onChange={(e) => setLCategory(e.target.value as LinkResource['category'])}
-                className="mt-1 w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs"
+                className="mt-1 w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900 dark:text-white"
               >
                 {LINK_CATEGORIES.map((c) => (
                   <option key={c} value={c}>
@@ -331,7 +335,7 @@ export const VoiceAndLinksView: React.FC = () => {
           </div>
 
           <div>
-            <label htmlFor="l-url" className="block text-xs font-medium text-slate-700">
+            <label htmlFor="l-url" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
               Approved URL
             </label>
             <input
@@ -341,12 +345,12 @@ export const VoiceAndLinksView: React.FC = () => {
               value={lUrl}
               onChange={(e) => setLUrl(e.target.value)}
               placeholder="https://..."
-              className="mt-1 w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-mono"
+              className="mt-1 w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-mono dark:border-slate-700 dark:bg-slate-900 dark:text-white"
             />
           </div>
 
           <div>
-            <label htmlFor="l-keywords" className="block text-xs font-medium text-slate-700">
+            <label htmlFor="l-keywords" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
               Contextual Trigger Keywords
             </label>
             <input
@@ -355,12 +359,12 @@ export const VoiceAndLinksView: React.FC = () => {
               value={lKeywords}
               onChange={(e) => setLKeywords(e.target.value)}
               placeholder="e.g. portfolio, work, instagram, book, pricing"
-              className="mt-1 w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs"
+              className="mt-1 w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900 dark:text-white"
             />
           </div>
 
           <div>
-            <label htmlFor="l-desc" className="block text-xs font-medium text-slate-700">
+            <label htmlFor="l-desc" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
               Description
             </label>
             <input
@@ -369,7 +373,7 @@ export const VoiceAndLinksView: React.FC = () => {
               value={lDesc}
               onChange={(e) => setLDesc(e.target.value)}
               placeholder="When should the AI share this link?"
-              className="mt-1 w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs"
+              className="mt-1 w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900 dark:text-white"
             />
           </div>
 
@@ -382,32 +386,32 @@ export const VoiceAndLinksView: React.FC = () => {
           </button>
         </form>
 
-        <div className="divide-y divide-slate-200">
+        <div className="divide-y divide-slate-200 dark:divide-slate-800">
           {links.map((link) => (
             <div key={link.id} className="py-3.5 flex items-start justify-between gap-3">
               <div className="min-w-0 space-y-1">
                 <div className="flex items-center gap-2">
                   <Link2 className="h-3.5 w-3.5 text-slate-400 shrink-0" />
-                  <span className="text-sm font-medium text-slate-900">{link.title}</span>
+                  <span className="text-sm font-medium text-slate-900 dark:text-white">{link.title}</span>
                   <span className="text-xs text-slate-400">· {link.category}</span>
                 </div>
                 <a
                   href={link.url}
                   target="_blank"
                   rel="noreferrer"
-                  className="inline-flex items-center gap-1 text-xs font-mono text-blue-600 hover:underline break-all"
+                  className="inline-flex items-center gap-1 text-xs font-mono text-blue-600 hover:underline break-all dark:text-blue-400"
                 >
                   <span>{link.url}</span>
                   <ExternalLink className="h-3 w-3 shrink-0" />
                 </a>
-                <p className="text-xs text-slate-600">{link.description}</p>
+                <p className="text-xs text-slate-600 dark:text-slate-400">{link.description}</p>
                 <div className="text-xs text-slate-400">Triggers: {link.triggerKeywords}</div>
               </div>
               <button
                 type="button"
                 aria-label={`Delete link ${link.title}`}
                 onClick={() => api.deleteLink(link.id).then(setLinks)}
-                className="rounded-md p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600 shrink-0"
+                className="rounded-md p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600 shrink-0 dark:hover:bg-red-950/40"
               >
                 <Trash2 className="h-3.5 w-3.5" />
               </button>

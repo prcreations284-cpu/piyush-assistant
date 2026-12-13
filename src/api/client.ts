@@ -9,7 +9,9 @@ import type {
   ProductItem,
   PromotionHistoryItem,
   TelegramAccountStatus,
+  TrainingChatMessage,
   TrainingExample,
+  TrainingInstruction,
   VoiceClip,
   WeeklyPromotionSettings,
 } from '../types';
@@ -29,13 +31,18 @@ async function request<T>(url: string, options?: RequestInit, fallback?: () => T
   const contentType = res.headers.get('content-type') || '';
   const isJson = contentType.includes('application/json');
 
-  // If the deployment serves static dist/ only (no Express /api backend), switch cleanly to static preview fallback
-  if (res.status === 404 && !isJson && fallback) {
-    staticPreviewMode = true;
-    return fallback();
+  // If the deployment serves static dist/ only (no Express /api backend) or returns HTML instead of JSON, switch cleanly to static preview fallback
+  if (!isJson) {
+    if (fallback && (res.status === 404 || res.ok)) {
+      staticPreviewMode = true;
+      return fallback();
+    }
+    throw new Error(`Unexpected non-JSON response from ${url} (${res.status}).`);
   }
 
-  const data = isJson ? await res.json().catch(() => ({})) : {};
+  const data = await res.json().catch(() => {
+    throw new Error(`Invalid JSON response from ${url} (${res.status}).`);
+  });
   if (!res.ok) {
     throw new Error((data as { error?: string }).error || `Request failed (${res.status})`);
   }
@@ -43,8 +50,13 @@ async function request<T>(url: string, options?: RequestInit, fallback?: () => T
 }
 
 export const api = {
-  getDashboard: () =>
-    request<DashboardPayload>('/api/dashboard', undefined, () => buildStaticDashboard()),
+  getDashboard: async () => {
+    const data = await request<DashboardPayload>('/api/dashboard', undefined, () => buildStaticDashboard());
+    if (!data?.personality || !data?.automation || !data?.telegram || !data?.metrics) {
+      throw new Error('Incomplete dashboard payload received from server.');
+    }
+    return data;
+  },
 
   updateAutomation: (patch: Partial<AutomationConfig>) =>
     request<AutomationConfig>(
@@ -111,6 +123,177 @@ export const api = {
         s.personality = { ...s.personality, ...patch, updatedAt: new Date().toISOString() };
         saveStaticStore(s);
         return s.personality;
+      }
+    ),
+  resetPersonality: () =>
+    request<PersonalityConfig>('/api/personality/reset', { method: 'POST' }, () => {
+      const s = loadStaticStore();
+      s.personality = {
+        ...s.personality,
+        personaName: 'Sakshi',
+        gender: 'female',
+        language: 'hinglish',
+        formality: 3,
+        humour: 7,
+        emotionalTone: 8,
+        sentenceLength: 'short',
+        emojiFrequency: 'minimal',
+        updatedAt: new Date().toISOString(),
+      };
+      saveStaticStore(s);
+      return s.personality;
+    }),
+  restoreDefaultName: () =>
+    request<PersonalityConfig>('/api/personality/restore-name', { method: 'POST' }, () => {
+      const s = loadStaticStore();
+      s.personality = { ...s.personality, personaName: 'Sakshi', updatedAt: new Date().toISOString() };
+      saveStaticStore(s);
+      return s.personality;
+    }),
+
+  // ChatGPT-style Train Your Assistant APIs
+  getTrainingAssistant: () =>
+    request<{
+      chatMessages: TrainingChatMessage[];
+      instructions: TrainingInstruction[];
+      personality: PersonalityConfig;
+    }>('/api/training-assistant', undefined, () => {
+      const s = loadStaticStore();
+      return {
+        chatMessages: s.trainingChatMessages || [],
+        instructions: s.trainingInstructions || [],
+        personality: s.personality,
+      };
+    }),
+  sendTrainingChat: (message: string) =>
+    request<{
+      chatMessages: TrainingChatMessage[];
+      instructions: TrainingInstruction[];
+      personality: PersonalityConfig;
+      engineUsed: string;
+    }>(
+      '/api/training-assistant/chat',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message }),
+      },
+      () => {
+        const s = loadStaticStore();
+        const now = new Date().toISOString();
+        const instrId = `ti-${Date.now()}`;
+        s.trainingInstructions = [
+          {
+            id: instrId,
+            instruction: message,
+            category: 'behaviour',
+            active: true,
+            sourceMessageId: null,
+            createdAt: now,
+            updatedAt: now,
+          },
+          ...(s.trainingInstructions || []),
+        ];
+        s.trainingChatMessages = [
+          ...(s.trainingChatMessages || []),
+          { id: `tc-u-${Date.now()}`, role: 'user', content: message, extractedInstructionIds: [instrId], createdAt: now },
+          {
+            id: `tc-a-${Date.now() + 1}`,
+            role: 'assistant',
+            content: `Achha samajh gayi! Maine "${message}" save kar liya hai 😊`,
+            extractedInstructionIds: [instrId],
+            createdAt: now,
+          },
+        ];
+        saveStaticStore(s);
+        return {
+          chatMessages: s.trainingChatMessages,
+          instructions: s.trainingInstructions,
+          personality: s.personality,
+          engineUsed: 'static-preview',
+        };
+      }
+    ),
+  addTrainingInstruction: (instruction: string, category: TrainingInstruction['category']) =>
+    request<TrainingInstruction[]>(
+      '/api/training-assistant/instructions',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ instruction, category }),
+      },
+      () => {
+        const s = loadStaticStore();
+        const now = new Date().toISOString();
+        s.trainingInstructions = [
+          {
+            id: `ti-${Date.now()}`,
+            instruction,
+            category,
+            active: true,
+            sourceMessageId: null,
+            createdAt: now,
+            updatedAt: now,
+          },
+          ...(s.trainingInstructions || []),
+        ];
+        saveStaticStore(s);
+        return s.trainingInstructions;
+      }
+    ),
+  updateTrainingInstruction: (
+    id: string,
+    patch: Partial<Pick<TrainingInstruction, 'instruction' | 'category' | 'active'>>
+  ) =>
+    request<TrainingInstruction[]>(
+      `/api/training-assistant/instructions/${id}`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      },
+      () => {
+        const s = loadStaticStore();
+        s.trainingInstructions = (s.trainingInstructions || []).map((i) =>
+          i.id === id ? { ...i, ...patch, updatedAt: new Date().toISOString() } : i
+        );
+        saveStaticStore(s);
+        return s.trainingInstructions;
+      }
+    ),
+  deleteTrainingInstruction: (id: string) =>
+    request<TrainingInstruction[]>(
+      `/api/training-assistant/instructions/${id}`,
+      { method: 'DELETE' },
+      () => {
+        const s = loadStaticStore();
+        s.trainingInstructions = (s.trainingInstructions || []).filter((i) => i.id !== id);
+        saveStaticStore(s);
+        return s.trainingInstructions;
+      }
+    ),
+  resetTrainingAssistant: (options?: { clearInstructions?: boolean; clearChat?: boolean }) =>
+    request<{
+      chatMessages: TrainingChatMessage[];
+      instructions: TrainingInstruction[];
+      personality: PersonalityConfig;
+    }>(
+      '/api/training-assistant/reset',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(options || { clearInstructions: true, clearChat: true }),
+      },
+      () => {
+        const s = loadStaticStore();
+        if (options?.clearInstructions !== false) s.trainingInstructions = [];
+        if (options?.clearChat !== false) s.trainingChatMessages = [];
+        saveStaticStore(s);
+        return {
+          chatMessages: s.trainingChatMessages,
+          instructions: s.trainingInstructions,
+          personality: s.personality,
+        };
       }
     ),
 

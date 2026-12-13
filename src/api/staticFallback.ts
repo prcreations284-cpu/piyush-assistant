@@ -8,12 +8,14 @@ import type {
   PersonalityConfig,
   ProductItem,
   PromotionHistoryItem,
+  TrainingChatMessage,
   TrainingExample,
+  TrainingInstruction,
   VoiceClip,
   WeeklyPromotionSettings,
 } from '../types';
 
-const STORAGE_KEY = 'personal_ai_static_preview_v1';
+const STORAGE_KEY = 'personal_ai_static_preview_v2';
 
 interface StaticStore {
   personality: PersonalityConfig;
@@ -21,6 +23,8 @@ interface StaticStore {
   contacts: ContactRecord[];
   memories: MemoryItem[];
   training: TrainingExample[];
+  trainingInstructions: TrainingInstruction[];
+  trainingChatMessages: TrainingChatMessage[];
   voices: VoiceClip[];
   links: LinkResource[];
   products: ProductItem[];
@@ -41,22 +45,22 @@ function createInitialStore(): StaticStore {
   return {
     personality: {
       id: 1,
-      personaName: 'Aarav Mehta',
-      gender: 'male',
+      personaName: 'Sakshi',
+      gender: 'female',
       language: 'hinglish',
-      formality: 5,
-      humour: 6,
-      emotionalTone: 7,
+      formality: 3,
+      humour: 7,
+      emotionalTone: 8,
       sentenceLength: 'short',
       emojiFrequency: 'minimal',
       vocabularyNotes:
-        'Uses natural Indian conversational phrases like "Haan samajh gaya", "Dekh ke batata hoon", "Let me check".',
+        'Natural Indian WhatsApp Hinglish: "Haan samajh gayi", "Achhaaa 😂", "Arey sach mein?", "Phir kya hua?", "Achha baba 😂", "Ruko batati hoon".',
       conversationalBehaviour:
-        'Warm, attentive, remembers ongoing topics, asks helpful follow-ups without being pushy.',
+        'Normal Indian girl working at a spa. Sweet, caring, friendly, expressive, and slightly playful.',
       professionalBehaviour:
-        'Crisp, transparent on pricing and availability, shares only approved links and facts.',
-      casualBehaviour: 'Relaxed, friendly, uses light situational humour with close contacts.',
-      availabilityStatus: 'Available weekdays 10:00 AM - 7:00 PM IST; currently away for focused work.',
+        'Polite, clear, warm, and honest on timings and availability without sounding robotic.',
+      casualBehaviour: 'Comfortable, warm, lightly teasing, uses occasional cute emojis ❤️😂🥰.',
+      availabilityStatus: 'Works at a spa; replies warmly in between client sessions and whenever free.',
       updatedAt: now,
     },
     automation: {
@@ -191,6 +195,17 @@ function createInitialStore(): StaticStore {
         scope: 'category',
         scopeTarget: 'Friend',
         approved: true,
+        createdAt: now,
+      },
+    ],
+    trainingInstructions: [],
+    trainingChatMessages: [
+      {
+        id: 'tc-welcome',
+        role: 'assistant',
+        content:
+          'Hi! Main Sakshi hoon 😊 Mujhse normal ChatGPT ki tarah baat karke batao mujhe kaise baat karni chahiye!',
+        extractedInstructionIds: [],
         createdAt: now,
       },
     ],
@@ -355,13 +370,51 @@ function createInitialStore(): StaticStore {
 }
 
 export function loadStaticStore(): StaticStore {
+  const initial = createInitialStore();
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) return JSON.parse(raw) as StaticStore;
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<StaticStore> | null;
+      if (parsed && typeof parsed === 'object') {
+        return {
+          ...initial,
+          ...parsed,
+          personality: {
+            ...initial.personality,
+            ...(parsed.personality || {}),
+            personaName: parsed.personality?.personaName || initial.personality.personaName,
+          },
+          automation: {
+            ...initial.automation,
+            ...(parsed.automation || {}),
+          },
+          promotionSettings: {
+            ...initial.promotionSettings,
+            ...(parsed.promotionSettings || {}),
+          },
+          contacts: Array.isArray(parsed.contacts) ? parsed.contacts : initial.contacts,
+          memories: Array.isArray(parsed.memories) ? parsed.memories : initial.memories,
+          training: Array.isArray(parsed.training) ? parsed.training : initial.training,
+          trainingInstructions: Array.isArray(parsed.trainingInstructions)
+            ? parsed.trainingInstructions
+            : initial.trainingInstructions,
+          trainingChatMessages: Array.isArray(parsed.trainingChatMessages)
+            ? parsed.trainingChatMessages
+            : initial.trainingChatMessages,
+          voices: Array.isArray(parsed.voices) ? parsed.voices : initial.voices,
+          links: Array.isArray(parsed.links) ? parsed.links : initial.links,
+          products: Array.isArray(parsed.products) ? parsed.products : initial.products,
+          promotionHistory: Array.isArray(parsed.promotionHistory)
+            ? parsed.promotionHistory
+            : initial.promotionHistory,
+          messages: Array.isArray(parsed.messages) ? parsed.messages : initial.messages,
+          activityLogs: Array.isArray(parsed.activityLogs) ? parsed.activityLogs : initial.activityLogs,
+        };
+      }
+    }
   } catch {
     // ignore storage errors
   }
-  const initial = createInitialStore();
   saveStaticStore(initial);
   return initial;
 }
@@ -415,5 +468,6 @@ export function buildStaticDashboard(): DashboardPayload {
     }),
     activityLogs: s.activityLogs,
     contacts: s.contacts,
+    trainingInstructionsCount: (s.trainingInstructions || []).filter((i) => i.active).length,
   };
 }

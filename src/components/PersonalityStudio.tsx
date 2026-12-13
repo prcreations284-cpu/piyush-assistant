@@ -1,34 +1,83 @@
 import React from 'react';
-import { Check, Save } from 'lucide-react';
+import { Check, MessageSquarePlus, RotateCcw, Save } from 'lucide-react';
 import { api } from '../api/client';
 import type { LanguagePreference, PersonaGender, PersonalityConfig } from '../types';
 
 interface PersonalityStudioProps {
   personality: PersonalityConfig;
   onUpdated: (next: PersonalityConfig) => void;
+  onNavigateTraining: () => void;
 }
 
 export const PersonalityStudio: React.FC<PersonalityStudioProps> = ({
   personality,
   onUpdated,
+  onNavigateTraining,
 }) => {
   const [form, setForm] = React.useState<PersonalityConfig>(personality);
   const [saving, setSaving] = React.useState(false);
-  const [savedBanner, setSavedBanner] = React.useState(false);
+  const [savedBanner, setSavedBanner] = React.useState<string | null>(null);
+  const [errorBanner, setErrorBanner] = React.useState<string | null>(null);
+  const [confirmReset, setConfirmReset] = React.useState(false);
 
   React.useEffect(() => {
     setForm(personality);
   }, [personality]);
 
+  const showSaved = (msg: string) => {
+    setSavedBanner(msg);
+    setErrorBanner(null);
+    window.setTimeout(() => {
+      setSavedBanner((curr) => (curr === msg ? null : curr));
+    }, 3500);
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!form.personaName.trim()) {
+      setErrorBanner('Assistant Name cannot be empty.');
+      return;
+    }
     setSaving(true);
-    setSavedBanner(false);
+    setSavedBanner(null);
     try {
-      const next = await api.updatePersonality(form);
+      const next = await api.updatePersonality({
+        ...form,
+        personaName: form.personaName.trim(),
+      });
       onUpdated(next);
-      setSavedBanner(true);
-      setTimeout(() => setSavedBanner(false), 3000);
+      showSaved('Personality settings saved');
+    } catch (err) {
+      setErrorBanner((err as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleRestoreDefaultName = async () => {
+    setSaving(true);
+    try {
+      const next = await api.restoreDefaultName();
+      setForm(next);
+      onUpdated(next);
+      showSaved(`Assistant Name restored to ${next.personaName}`);
+    } catch (err) {
+      setErrorBanner((err as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleResetPersonality = async () => {
+    setSaving(true);
+    try {
+      const next = await api.resetPersonality();
+      setForm(next);
+      onUpdated(next);
+      setConfirmReset(false);
+      showSaved(`Personality reset to ${next.personaName} default`);
+    } catch (err) {
+      setErrorBanner((err as Error).message);
     } finally {
       setSaving(false);
     }
@@ -43,6 +92,57 @@ export const PersonalityStudio: React.FC<PersonalityStudioProps> = ({
 
   return (
     <form onSubmit={handleSave} className="space-y-6">
+      <div className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <h2 className="text-sm font-semibold text-slate-900">
+            {form.personaName || 'Sakshi'} — Personality &amp; Conversational Style
+          </h2>
+          <p className="mt-0.5 text-xs text-slate-500">
+            Custom training instructions from Train Your Assistant take Priority 1 over these baseline personality settings.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={onNavigateTraining}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-700 whitespace-nowrap"
+          >
+            <MessageSquarePlus className="h-3.5 w-3.5" />
+            <span>Train Your Assistant</span>
+          </button>
+
+          {confirmReset ? (
+            <div className="flex items-center gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-1.5 text-xs">
+              <span className="font-medium text-red-800 whitespace-nowrap">Reset to Sakshi?</span>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={handleResetPersonality}
+                className="rounded bg-red-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-red-700 whitespace-nowrap"
+              >
+                Confirm
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmReset(false)}
+                className="rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+              >
+                Cancel
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setConfirmReset(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:border-red-200 hover:text-red-700 whitespace-nowrap"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              <span>Reset Personality</span>
+            </button>
+          )}
+        </div>
+      </div>
+
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         {/* Core Identity, Gender & Language */}
         <section className="rounded-xl border border-slate-200 bg-white p-6 space-y-5 lg:col-span-6">
@@ -51,14 +151,25 @@ export const PersonalityStudio: React.FC<PersonalityStudioProps> = ({
               Identity, Gender Persona &amp; Language
             </h2>
             <p className="mt-1 text-xs text-slate-500">
-              Configure your AI&apos;s persona independently of your account profile. Gender controls Hindi &amp; Hinglish verb inflection consistently.
+              Change Assistant Name anytime or tune gender &amp; language. Gender controls Hindi &amp; Hinglish verb inflection consistently.
             </p>
           </div>
 
           <div>
-            <label htmlFor="persona-name" className="block text-xs font-medium text-slate-700">
-              Persona Name
-            </label>
+            <div className="flex items-center justify-between gap-2">
+              <label htmlFor="persona-name" className="block text-xs font-medium text-slate-700">
+                Assistant Name
+              </label>
+              <button
+                type="button"
+                disabled={saving || form.personaName.trim() === 'Sakshi'}
+                onClick={handleRestoreDefaultName}
+                className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 hover:text-blue-700 disabled:text-slate-400 whitespace-nowrap"
+              >
+                <RotateCcw className="h-3 w-3" />
+                <span>Restore Default (Sakshi)</span>
+              </button>
+            </div>
             <input
               id="persona-name"
               type="text"
@@ -300,20 +411,23 @@ export const PersonalityStudio: React.FC<PersonalityStudioProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center justify-end gap-3 pt-2">
+        <div className="flex flex-wrap items-center justify-end gap-3 pt-2">
+          {errorBanner && (
+            <span className="text-xs font-medium text-red-700">{errorBanner}</span>
+          )}
           {savedBanner && (
             <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700">
               <Check className="h-4 w-4" />
-              <span>Personality configuration saved</span>
+              <span>{savedBanner}</span>
             </span>
           )}
           <button
             type="submit"
             disabled={saving}
-            className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-5 py-2.5 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+            className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-5 py-2.5 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50 whitespace-nowrap"
           >
             <Save className="h-3.5 w-3.5" />
-            <span>{saving ? 'Saving...' : 'Save Personality Settings'}</span>
+            <span>{saving ? 'Saving...' : 'Save Changes'}</span>
           </button>
         </div>
       </section>

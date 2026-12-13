@@ -4,6 +4,7 @@ import {
   BookOpen,
   LayoutDashboard,
   MessageSquare,
+  MessageSquarePlus,
   Mic,
   OctagonAlert,
   Radio,
@@ -17,6 +18,7 @@ import type { AutomationConfig, NavSection, OperatingMode, TelegramAccountStatus
 interface SidebarProps {
   activeSection: NavSection;
   onSelectSection: (section: NavSection) => void;
+  assistantName: string;
   automation: AutomationConfig;
   telegram: TelegramAccountStatus;
   pendingCount: number;
@@ -28,9 +30,10 @@ interface SidebarProps {
 
 const NAV_ITEMS: Array<{ id: NavSection; label: string; icon: React.ComponentType<{ className?: string }> }> = [
   { id: 'overview', label: 'Main Dashboard', icon: LayoutDashboard },
+  { id: 'train-assistant', label: 'Train Your Assistant', icon: MessageSquarePlus },
+  { id: 'personality', label: 'Personality Settings', icon: Sliders },
   { id: 'telegram', label: 'Telegram MTProto', icon: Radio },
   { id: 'monitor', label: 'Conversation Monitor', icon: MessageSquare },
-  { id: 'personality', label: 'Personality & Voice', icon: Sliders },
   { id: 'training', label: 'Training Centre', icon: BookOpen },
   { id: 'contacts', label: 'Contacts & Memory', icon: Users },
   { id: 'media', label: 'Voice & Link Library', icon: Mic },
@@ -40,6 +43,7 @@ const NAV_ITEMS: Array<{ id: NavSection; label: string; icon: React.ComponentTyp
 export const Sidebar: React.FC<SidebarProps> = ({
   activeSection,
   onSelectSection,
+  assistantName,
   automation,
   telegram,
   pendingCount,
@@ -49,6 +53,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onCloseMobile,
 }) => {
   const [avatarError, setAvatarError] = React.useState(false);
+  const initials = (assistantName || 'S')
+    .split(/\s+/)
+    .slice(0, 2)
+    .map((part) => part[0]?.toUpperCase() || '')
+    .join('') || 'S';
 
   const content = (
     <aside className="flex h-full w-[272px] flex-col border-r border-slate-200 bg-white">
@@ -64,12 +73,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
             />
           ) : (
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-slate-900 text-xs font-semibold text-white">
-              PA
+              {initials}
             </div>
           )}
           <div className="min-w-0">
             <div className="truncate font-display text-sm font-semibold text-slate-900">
-              Personal AI
+              {assistantName}
             </div>
             <div className="truncate text-xs text-slate-500">
               {telegram.connected ? telegram.accountDisplayName || 'MTProto Active' : 'MTProto Ready'}

@@ -3,6 +3,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import {
+  DEFAULT_ASSISTANT_NAME,
+  getDefaultSakshiPersonality,
+} from './engine/promptBuilder.ts';
 import type {
   ActivityLog,
   AutomationConfig,
@@ -13,7 +17,9 @@ import type {
   PersonalityConfig,
   ProductItem,
   PromotionHistoryItem,
+  TrainingChatMessage,
   TrainingExample,
+  TrainingInstruction,
   VoiceClip,
   WeeklyPromotionSettings,
 } from './types.ts';
@@ -270,6 +276,24 @@ export function initDatabase(): void {
       contact_id TEXT,
       created_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS training_instructions (
+      id TEXT PRIMARY KEY,
+      instruction TEXT NOT NULL,
+      category TEXT NOT NULL,
+      active INTEGER NOT NULL DEFAULT 1,
+      source_message_id TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS training_chat_messages (
+      id TEXT PRIMARY KEY,
+      role TEXT NOT NULL,
+      content TEXT NOT NULL,
+      extracted_instruction_ids TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL
+    );
   `);
 
   seedInitialData();
@@ -277,6 +301,7 @@ export function initDatabase(): void {
 
 function seedInitialData(): void {
   const now = new Date().toISOString();
+  const sakshi = getDefaultSakshiPersonality(now);
   const hasPersonality = db.prepare('SELECT COUNT(*) as count FROM personality_config').get() as { count: number };
 
   if (hasPersonality.count === 0) {
@@ -287,19 +312,40 @@ function seedInitialData(): void {
         professional_behaviour, casual_behaviour, availability_status, updated_at
       ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
-      'Aarav Mehta',
-      'male',
-      'hinglish',
-      5,
-      6,
-      7,
-      'short',
-      'minimal',
-      'Uses natural Indian conversational phrases like "Haan samajh gaya", "Dekh ke batata hoon", "Let me check". Avoids overly formal textbook Hindi or robotic chatbot phrasing.',
-      'Warm, attentive, remembers ongoing topics, asks helpful follow-ups without being pushy.',
-      'Crisp, transparent on pricing and availability, shares only approved links and facts.',
-      'Relaxed, friendly, uses light situational humour with close contacts.',
-      'Available weekdays 10:00 AM - 7:00 PM IST; currently away for focused work.',
+      sakshi.personaName,
+      sakshi.gender,
+      sakshi.language,
+      sakshi.formality,
+      sakshi.humour,
+      sakshi.emotionalTone,
+      sakshi.sentenceLength,
+      sakshi.emojiFrequency,
+      sakshi.vocabularyNotes,
+      sakshi.conversationalBehaviour,
+      sakshi.professionalBehaviour,
+      sakshi.casualBehaviour,
+      sakshi.availabilityStatus,
+      now
+    );
+  } else {
+    // Upgrade legacy untouched default starter persona to Sakshi
+    const existingP = db.prepare('SELECT persona_name, gender FROM personality_config WHERE id = 1').get() as
+      | { persona_name: string; gender: string }
+      | undefined;
+    const instrCount = db.prepare('SELECT COUNT(*) as count FROM training_instructions').get() as { count: number };
+    if (existingP && existingP.persona_name === 'Aarav Mehta' && existingP.gender === 'male' && instrCount.count === 0) {
+      updatePersonalityConfig(sakshi);
+    }
+  }
+
+  const hasTrainingChat = db.prepare('SELECT COUNT(*) as count FROM training_chat_messages').get() as { count: number };
+  if (hasTrainingChat.count === 0) {
+    db.prepare(`
+      INSERT INTO training_chat_messages (id, role, content, extracted_instruction_ids, created_at)
+      VALUES (?, 'assistant', ?, '[]', ?)
+    `).run(
+      `tc-${crypto.randomUUID().slice(0, 8)}`,
+      'Hi! Main Sakshi hoon 😊 Mujhse bilkul normal ChatGPT ki tarah baat karke batao mujhe kaise baat karni chahiye — jaise "Be more funny and playful", "Don\'t entertain disrespectful people", ya "Use natural Hinglish". Jo bhi bologe main permanently yaad rakhungi!',
       now
     );
   }
@@ -552,10 +598,39 @@ export function logActivity(
 }
 
 export function getPersonalityConfig(): PersonalityConfig {
-  const row = db.prepare('SELECT * FROM personality_config WHERE id = 1').get() as Record<string, unknown>;
+  const row = db.prepare('SELECT * FROM personality_config WHERE id = 1').get() as
+    | Record<string, unknown>
+    | undefined;
+  if (!row) {
+    const def = getDefaultSakshiPersonality();
+    const now = new Date().toISOString();
+    db.prepare(`
+      INSERT OR IGNORE INTO personality_config (
+        id, persona_name, gender, language, formality, humour, emotional_tone,
+        sentence_length, emoji_frequency, vocabulary_notes, conversational_behaviour,
+        professional_behaviour, casual_behaviour, availability_status, updated_at
+      ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      def.personaName,
+      def.gender,
+      def.language,
+      def.formality,
+      def.humour,
+      def.emotionalTone,
+      def.sentenceLength,
+      def.emojiFrequency,
+      def.vocabularyNotes,
+      def.conversationalBehaviour,
+      def.professionalBehaviour,
+      def.casualBehaviour,
+      def.availabilityStatus,
+      now
+    );
+    return { ...def, id: 1, updatedAt: now };
+  }
   return {
     id: Number(row.id),
-    personaName: String(row.persona_name),
+    personaName: String(row.persona_name || DEFAULT_ASSISTANT_NAME),
     gender: row.gender as PersonalityConfig['gender'],
     language: row.language as PersonalityConfig['language'],
     formality: Number(row.formality),
@@ -846,3 +921,140 @@ export function listActivityLogs(limit = 40): ActivityLog[] {
 export function getUploadDir(): string {
   return UPLOAD_DIR;
 }
+
+export function resetPersonalityToDefault(): PersonalityConfig {
+  return updatePersonalityConfig(getDefaultSakshiPersonality());
+}
+
+export function restoreDefaultAssistantName(): PersonalityConfig {
+  return updatePersonalityConfig({ personaName: DEFAULT_ASSISTANT_NAME });
+}
+
+export function listTrainingInstructions(): TrainingInstruction[] {
+  const rows = db
+    .prepare('SELECT * FROM training_instructions ORDER BY created_at DESC')
+    .all() as Array<Record<string, unknown>>;
+  return rows.map((row) => ({
+    id: String(row.id),
+    instruction: String(row.instruction),
+    category: row.category as TrainingInstruction['category'],
+    active: Boolean(row.active),
+    sourceMessageId: row.source_message_id ? String(row.source_message_id) : null,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  }));
+}
+
+export function addTrainingInstruction(
+  instruction: string,
+  category: TrainingInstruction['category'] = 'behaviour',
+  sourceMessageId: string | null = null
+): TrainingInstruction {
+  const now = new Date().toISOString();
+  const record: TrainingInstruction = {
+    id: `ti-${crypto.randomUUID().slice(0, 8)}`,
+    instruction: instruction.trim(),
+    category,
+    active: true,
+    sourceMessageId,
+    createdAt: now,
+    updatedAt: now,
+  };
+  db.prepare(`
+    INSERT INTO training_instructions (id, instruction, category, active, source_message_id, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    record.id,
+    record.instruction,
+    record.category,
+    1,
+    record.sourceMessageId,
+    record.createdAt,
+    record.updatedAt
+  );
+  return record;
+}
+
+export function updateTrainingInstruction(
+  id: string,
+  patch: Partial<Pick<TrainingInstruction, 'instruction' | 'category' | 'active'>>
+): TrainingInstruction | null {
+  const row = db.prepare('SELECT * FROM training_instructions WHERE id = ?').get(id) as
+    | Record<string, unknown>
+    | undefined;
+  if (!row) return null;
+
+  const now = new Date().toISOString();
+  const next: TrainingInstruction = {
+    id: String(row.id),
+    instruction: typeof patch.instruction === 'string' ? patch.instruction.trim() : String(row.instruction),
+    category: (patch.category || row.category) as TrainingInstruction['category'],
+    active: typeof patch.active === 'boolean' ? patch.active : Boolean(row.active),
+    sourceMessageId: row.source_message_id ? String(row.source_message_id) : null,
+    createdAt: String(row.created_at),
+    updatedAt: now,
+  };
+
+  db.prepare(`
+    UPDATE training_instructions
+    SET instruction = ?, category = ?, active = ?, updated_at = ?
+    WHERE id = ?
+  `).run(next.instruction, next.category, next.active ? 1 : 0, next.updatedAt, id);
+
+  return next;
+}
+
+export function deleteTrainingInstruction(id: string): void {
+  db.prepare('DELETE FROM training_instructions WHERE id = ?').run(id);
+}
+
+export function resetTrainingInstructions(): void {
+  db.prepare('DELETE FROM training_instructions').run();
+}
+
+export function listTrainingChatMessages(): TrainingChatMessage[] {
+  const rows = db
+    .prepare('SELECT * FROM training_chat_messages ORDER BY created_at ASC')
+    .all() as Array<Record<string, unknown>>;
+  return rows.map((row) => ({
+    id: String(row.id),
+    role: row.role as TrainingChatMessage['role'],
+    content: String(row.content),
+    extractedInstructionIds: JSON.parse(String(row.extracted_instruction_ids || '[]')) as string[],
+    createdAt: String(row.created_at),
+  }));
+}
+
+export function addTrainingChatMessage(
+  role: TrainingChatMessage['role'],
+  content: string,
+  extractedInstructionIds: string[] = []
+): TrainingChatMessage {
+  const record: TrainingChatMessage = {
+    id: `tc-${crypto.randomUUID().slice(0, 8)}`,
+    role,
+    content: content.trim(),
+    extractedInstructionIds,
+    createdAt: new Date().toISOString(),
+  };
+  db.prepare(`
+    INSERT INTO training_chat_messages (id, role, content, extracted_instruction_ids, created_at)
+    VALUES (?, ?, ?, ?, ?)
+  `).run(
+    record.id,
+    record.role,
+    record.content,
+    JSON.stringify(record.extractedInstructionIds),
+    record.createdAt
+  );
+  return record;
+}
+
+export function clearTrainingChatMessages(welcomeName = DEFAULT_ASSISTANT_NAME): void {
+  db.prepare('DELETE FROM training_chat_messages').run();
+  addTrainingChatMessage(
+    'assistant',
+    `Hi! Main ${welcomeName} hoon 😊 Mujhe batao mujhe kaise baat karni chahiye ya koi rule add karo — main sab permanently yaad rakhungi!`
+  );
+}
+

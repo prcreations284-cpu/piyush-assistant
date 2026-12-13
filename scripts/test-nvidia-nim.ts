@@ -8,6 +8,7 @@ import {
 import {
   getAutomationConfig,
   getPersonalityConfig,
+  getWeeklyPromotionSettings,
   initDatabase,
   listContacts,
   listLinks,
@@ -15,8 +16,8 @@ import {
   listMessages,
   listProducts,
   listTrainingExamples,
+  listTrainingInstructions,
   listVoiceClips,
-  getWeeklyPromotionSettings,
 } from '../server/db.ts';
 import { evaluateDecisionContext } from '../server/engine/decisionEngine.ts';
 
@@ -33,6 +34,7 @@ async function main() {
   console.log('Direct NVIDIA NIM Chat Completion reply:', directReply);
 
   initDatabase();
+
   const contacts = listContacts();
   const contact = contacts[0];
   if (!contact) {
@@ -65,6 +67,7 @@ async function main() {
     automation,
     memories,
     recentMessages,
+    trainingInstructions: listTrainingInstructions(),
     plan,
   });
 

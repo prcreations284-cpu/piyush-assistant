@@ -25,6 +25,7 @@ export type TrainingScope = 'contact' | 'category' | 'global';
 
 export type NavSection =
   | 'overview'
+  | 'train-assistant'
   | 'telegram'
   | 'personality'
   | 'training'
@@ -260,4 +261,24 @@ export interface DashboardPayload {
   pendingQueue: PendingQueueItem[];
   activityLogs: ActivityLog[];
   contacts: ContactRecord[];
+  trainingInstructionsCount?: number;
 }
+
+export interface TrainingInstruction {
+  id: string;
+  instruction: string;
+  category: 'personality' | 'style' | 'behaviour' | 'boundary' | 'example';
+  active: boolean;
+  sourceMessageId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TrainingChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  extractedInstructionIds: string[];
+  createdAt: string;
+}
+

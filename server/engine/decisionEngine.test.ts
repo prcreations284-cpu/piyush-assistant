@@ -22,12 +22,12 @@ import type {
 
 const basePersonality: PersonalityConfig = {
   id: 1,
-  personaName: 'Aarav',
-  gender: 'male',
+  personaName: 'Sakshi',
+  gender: 'female',
   language: 'auto',
-  formality: 5,
-  humour: 6,
-  emotionalTone: 7,
+  formality: 3,
+  humour: 7,
+  emotionalTone: 8,
   sentenceLength: 'short',
   emojiFrequency: 'minimal',
   vocabularyNotes: '',

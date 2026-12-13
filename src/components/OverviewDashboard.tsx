@@ -27,7 +27,16 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
   onApprovePending,
   onRejectPending,
 }) => {
-  const { telegram, automation, personality, metrics, pendingQueue, activityLogs, contacts } = data;
+  const {
+    telegram,
+    automation,
+    personality,
+    metrics,
+    pendingQueue,
+    activityLogs,
+    contacts,
+    trainingInstructionsCount = 0,
+  } = data;
   const [busyId, setBusyId] = React.useState<string | null>(null);
 
   const handleApprove = async (id: string, content: string) => {
@@ -73,6 +82,45 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
         </div>
       )}
 
+      {/* Active Assistant & Quick Training Strip */}
+      <section className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="text-sm font-semibold text-slate-900">
+              {personality.personaName}
+            </h2>
+            <span className="text-slate-300" aria-hidden="true">·</span>
+            <span className="text-xs text-slate-600 capitalize">
+              {personality.gender} · {personality.language}
+            </span>
+            <span className="text-slate-300" aria-hidden="true">·</span>
+            <span className="text-xs text-slate-600 tabular-nums">
+              {trainingInstructionsCount} custom training {trainingInstructionsCount === 1 ? 'rule' : 'rules'} active
+            </span>
+          </div>
+          <p className="mt-0.5 text-xs text-slate-500 truncate">
+            {personality.conversationalBehaviour}
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => onNavigate('train-assistant')}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-700 whitespace-nowrap"
+          >
+            <span>Train Your Assistant</span>
+            <ArrowRight className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('personality')}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+          >
+            <span>Personality Settings</span>
+          </button>
+        </div>
+      </section>
+
       {/* Primary KPI Grid */}
       <section aria-label="Key communication metrics" className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
         <div className="rounded-xl border border-slate-200 bg-white p-4">
@@ -98,7 +146,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
             {automation.emergencyStopped ? 'Stopped' : `${automation.operatingMode} Mode`}
           </div>
           <div className="mt-1 text-xs text-slate-500 truncate">
-            {personality.personaName} · {personality.gender}
+            {personality.personaName} · <span className="capitalize">{personality.gender}</span>
           </div>
         </div>
 

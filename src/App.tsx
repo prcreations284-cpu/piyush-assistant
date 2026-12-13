@@ -9,8 +9,9 @@ import { Sidebar } from './components/Sidebar';
 import { TelegramConnectionView } from './components/TelegramConnectionView';
 import { TopBar } from './components/TopBar';
 import { TrainingCentre } from './components/TrainingCentre';
+import { TrainYourAssistantView } from './components/TrainYourAssistantView';
 import { VoiceAndLinksView } from './components/VoiceAndLinksView';
-import type { DashboardPayload, NavSection, OperatingMode } from './types';
+import type { DashboardPayload, NavSection, OperatingMode, PersonalityConfig } from './types';
 
 export default function App() {
   const [section, setSection] = React.useState<NavSection>('overview');
@@ -22,8 +23,11 @@ export default function App() {
   const loadDashboard = React.useCallback(async () => {
     try {
       const data = await api.getDashboard();
+      if (!data?.personality || !data?.automation || !data?.telegram || !data?.metrics) {
+        throw new Error('Incomplete dashboard data.');
+      }
       setDashboard(data);
-      setSelectedContactId((prev) => prev || data.contacts[0]?.id || '');
+      setSelectedContactId((prev) => prev || data.contacts?.[0]?.id || '');
       setError(null);
     } catch (err) {
       setError((err as Error).message);
@@ -39,6 +43,10 @@ export default function App() {
     }, 15_000);
     return () => window.clearInterval(timer);
   }, [loadDashboard]);
+
+  const handlePersonalitySync = React.useCallback((next: PersonalityConfig) => {
+    setDashboard((prev) => (prev ? { ...prev, personality: next } : prev));
+  }, []);
 
   const handleStopAutomation = async () => {
     await api.stopAutomation();
@@ -74,21 +82,38 @@ export default function App() {
     await loadDashboard();
   };
 
-  if (!dashboard) {
+  if (!dashboard || !dashboard.personality || !dashboard.automation || !dashboard.telegram || !dashboard.metrics) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-slate-50 p-6">
-        <div className="rounded-xl border border-slate-200 bg-white px-6 py-5 text-sm text-slate-600">
-          {error ? `Failed to load Personal AI Console: ${error}` : 'Loading Personal AI Dashboard...'}
+        <div className="rounded-xl border border-slate-200 bg-white px-6 py-5 text-sm text-slate-600 space-y-3">
+          <div>
+            {error ? `Failed to load Assistant Console: ${error}` : 'Loading Assistant Dashboard...'}
+          </div>
+          {error && (
+            <button
+              type="button"
+              onClick={() => {
+                setError(null);
+                loadDashboard();
+              }}
+              className="rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-blue-700"
+            >
+              Retry
+            </button>
+          )}
         </div>
       </div>
     );
   }
+
+  const assistantName = dashboard.personality.personaName || 'Sakshi';
 
   return (
     <div className="flex h-screen overflow-hidden bg-slate-50 text-slate-900">
       <Sidebar
         activeSection={section}
         onSelectSection={setSection}
+        assistantName={assistantName}
         automation={dashboard.automation}
         telegram={dashboard.telegram}
         pendingCount={dashboard.metrics.pendingApprovals}
@@ -101,6 +126,7 @@ export default function App() {
       <div className="flex flex-1 flex-col min-w-0 overflow-hidden">
         <TopBar
           activeSection={section}
+          assistantName={assistantName}
           telegram={dashboard.telegram}
           automation={dashboard.automation}
           onOpenMobileNav={() => setMobileOpen(true)}
@@ -125,6 +151,15 @@ export default function App() {
               />
             )}
 
+            {section === 'train-assistant' && (
+              <TrainYourAssistantView
+                personality={dashboard.personality}
+                onPersonalityChange={handlePersonalitySync}
+                onOpenPersonalitySettings={() => setSection('personality')}
+                onRefreshDashboard={loadDashboard}
+              />
+            )}
+
             {section === 'telegram' && (
               <TelegramConnectionView
                 status={dashboard.telegram}
@@ -135,7 +170,11 @@ export default function App() {
             {section === 'personality' && (
               <PersonalityStudio
                 personality={dashboard.personality}
-                onUpdated={() => loadDashboard()}
+                onUpdated={(next) => {
+                  handlePersonalitySync(next);
+                  loadDashboard();
+                }}
+                onNavigateTraining={() => setSection('train-assistant')}
               />
             )}
 
@@ -157,6 +196,7 @@ export default function App() {
                 contacts={dashboard.contacts}
                 selectedContactId={selectedContactId}
                 onSelectContact={setSelectedContactId}
+                assistantName={assistantName}
                 automation={dashboard.automation}
                 onAutomationChange={() => loadDashboard()}
                 onRefreshAll={loadDashboard}

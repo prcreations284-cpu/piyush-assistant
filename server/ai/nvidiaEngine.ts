@@ -1,4 +1,7 @@
-import { buildGenderGrammarDirective } from '../engine/decisionEngine.ts';
+import {
+  buildAssistantSystemPrompt,
+  parseTrainingChatFallback,
+} from '../engine/promptBuilder.ts';
 import type { PreEvaluationPlan } from '../engine/decisionEngine.ts';
 import type {
   AutomationConfig,
@@ -6,6 +9,8 @@ import type {
   MemoryItem,
   MessageRecord,
   PersonalityConfig,
+  TrainingChatMessage,
+  TrainingInstruction,
 } from '../types.ts';
 
 export const DEFAULT_NVIDIA_BASE_URL = 'https://integrate.api.nvidia.com/v1';
@@ -239,51 +244,13 @@ export interface GenerateReplyContext {
   memories: MemoryItem[];
   recentMessages: MessageRecord[];
   plan: PreEvaluationPlan;
+  trainingInstructions?: TrainingInstruction[];
 }
 
 export async function generatePersonalAiReply(
   ctx: GenerateReplyContext
 ): Promise<{ replyText: string; extractedMemory: string | null }> {
   const { contact, personality, automation, memories, recentMessages, plan, incomingText } = ctx;
-
-  const genderDirective = buildGenderGrammarDirective(personality.gender, plan.detectedLanguage);
-
-  const languageDirective =
-    plan.detectedLanguage === 'hindi'
-      ? 'Respond in natural conversational Hindi (Devanagari or easy conversational Hindi matching user script), NOT textbook Hindi.'
-      : plan.detectedLanguage === 'hinglish'
-        ? 'Respond in natural Indian conversational Hinglish (mixing everyday Hindi and English naturally, e.g., "Haan, samajh gaya", "Let me check and get back to you"). Never repeat the exact same catchphrase excessively.'
-        : 'Respond in fluent, warm everyday English.';
-
-  const sentenceDirective =
-    personality.sentenceLength === 'short'
-      ? 'Keep replies concise (1-2 natural sentences).'
-      : personality.sentenceLength === 'medium'
-        ? 'Keep replies balanced (2-4 natural sentences).'
-        : 'Provide thoughtful, clear multi-sentence replies where helpful.';
-
-  const emojiDirective =
-    personality.emojiFrequency === 'none'
-      ? 'Use zero emojis.'
-      : personality.emojiFrequency === 'minimal'
-        ? 'Use at most 1 subtle emoji only when genuinely natural.'
-        : 'Use light, friendly emojis where appropriate.';
-
-  const memoryBlock =
-    memories.length > 0
-      ? memories.map((m) => `- [${m.memoryType}] ${m.content}`).join('\n')
-      : '- No prior stored memories for this contact yet.';
-
-  const trainingBlock =
-    plan.scopedTrainingExamples.length > 0
-      ? plan.scopedTrainingExamples
-          .slice(0, 8)
-          .map(
-            (t) =>
-              `- Type: ${t.exampleType} | Input: "${t.inputText}" -> Preferred Style/Reply: "${t.preferredReply}"`
-          )
-          .join('\n')
-      : '- No scoped training examples matched.';
 
   const historyBlock =
     recentMessages.length > 0
@@ -293,64 +260,14 @@ export async function generatePersonalAiReply(
           .join('\n')
       : 'No prior messages in thread.';
 
-  const approvedLinkBlock = plan.matchedLink
-    ? `APPROVED LINK RELEVANT TO THIS TOPIC: Title="${plan.matchedLink.title}", URL="${plan.matchedLink.url}" (${plan.matchedLink.description}). Only share this exact URL if helpful.`
-    : 'NO APPROVED LINK MATCHED. Never invent or guess any URL.';
-
-  const approvedProductBlock = plan.matchedProduct
-    ? `RELEVANT APPROVED PRODUCT: Name="${plan.matchedProduct.name}", Price="${plan.matchedProduct.price}", Offer="${plan.matchedProduct.promotionalOffer}", PurchaseLink="${plan.matchedProduct.purchaseLink}", Features="${plan.matchedProduct.features}", FAQs="${plan.matchedProduct.faqs}". Be transparent if recommending it, never invent discounts/guarantees, and respect if the contact declines.`
-    : 'NO PRODUCT RECOMMENDATION NEEDED FOR THIS MESSAGE.';
-
-  const systemInstruction = `
-You are acting as the personal AI communication assistant for ${personality.personaName}.
-You are replying on their personal Telegram account ONLY when they are unavailable.
-NEVER sound like a generic corporate chatbot. Sound human, grounded, and consistent with the owner's configured voice.
-
-PERSONA & GRAMMAR:
-- Persona Name: ${personality.personaName}
-- Gender Persona: ${personality.gender}
-- ${genderDirective}
-- ${languageDirective}
-- Formality (1-10): ${personality.formality}/10
-- Humour (1-10): ${personality.humour}/10
-- Emotional Tone (1-10): ${personality.emotionalTone}/10
-- ${sentenceDirective}
-- ${emojiDirective}
-- Vocabulary Notes: ${personality.vocabularyNotes}
-- Conversational Behaviour: ${personality.conversationalBehaviour}
-- Professional Behaviour: ${personality.professionalBehaviour}
-- Casual Behaviour: ${personality.casualBehaviour}
-- Owner's Real Availability: ${personality.availabilityStatus}
-
-HONESTY & ANTI-HALLUCINATION GUARDRAILS (STRICT):
-1. ${automation.honestAiDisclosure ? 'If the contact asks whether they are speaking with AI or a bot, answer honestly that you are their personal AI assistant helping while they are unavailable, and offer to notify them.' : 'Keep tone natural and transparent.'}
-2. NEVER invent personal activities, meetings, experiences, promises, or commitments. If asked about availability or scheduling, use ONLY the Owner's Real Availability above or say you will check and confirm.
-3. NEVER invent URLs, discounts, product benefits, testimonials, or financial commitments.
-4. NEVER pretend to have human personal experiences or use emotional manipulation.
-5. NEVER expose information from any other contact. Use ONLY the memories listed below for ${contact.displayName}.
-${plan.isPromotionOptOut ? '6. The user is opting out of promotional updates. Acknowledge respectfully and confirm promotions will stop.' : ''}
-
-CONTACT PROFILE:
-- Name: ${contact.displayName} (${contact.relationshipCategory})
-- Notes: ${contact.notes}
-
-ISOLATED CONTACT MEMORIES:
-${memoryBlock}
-
-SCOPED TRAINING EXAMPLES:
-${trainingBlock}
-
-APPROVED RESOURCES:
-${approvedLinkBlock}
-${approvedProductBlock}
-
-OUTPUT FORMAT (STRICT JSON ONLY):
-Return a single JSON object with exactly two string keys and no markdown wrapper:
-{
-  "replyText": "string",
-  "extractedMemory": "string or empty string"
-}
-`.trim();
+  const systemInstruction = buildAssistantSystemPrompt({
+    personality,
+    automation,
+    contact,
+    memories,
+    plan,
+    customInstructions: ctx.trainingInstructions || [],
+  });
 
   const prompt = `
 RECENT CONVERSATION HISTORY WITH ${contact.displayName}:
@@ -371,13 +288,17 @@ Generate the exact replyText to send (or present for approval), and optionally e
       { role: 'system', content: systemInstruction },
       { role: 'user', content: prompt },
     ],
+    maxTokens: 1500,
   });
 
   const parsed = extractJsonObject(rawText);
   const replyText =
     parsed && typeof parsed.replyText === 'string'
       ? parsed.replyText.trim()
-      : rawText.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+      : rawText
+          .replace(/<think>[\s\S]*?<\/think>/gi, '')
+          .replace(/<think>[\s\S]*/gi, '')
+          .trim();
 
   const extractedMemory =
     parsed && typeof parsed.extractedMemory === 'string' && parsed.extractedMemory.trim().length > 3
@@ -388,6 +309,113 @@ Generate the exact replyText to send (or present for approval), and optionally e
     replyText,
     extractedMemory,
   };
+}
+
+export async function runConversationalTrainingTurn(params: {
+  userMessage: string;
+  history: TrainingChatMessage[];
+  personality: PersonalityConfig;
+  existingInstructions: TrainingInstruction[];
+  automation: AutomationConfig;
+}): Promise<{
+  assistantReply: string;
+  extractedInstructions: Array<{ instruction: string; category: TrainingInstruction['category'] }>;
+  suggestedName: string | null;
+  engineUsed: 'nvidia' | 'local-parser';
+}> {
+  const apiKey = getNvidiaApiKey();
+  const fallback = parseTrainingChatFallback(params.userMessage, params.personality.personaName);
+
+  if (!apiKey) {
+    return { ...fallback, engineUsed: 'local-parser' };
+  }
+
+  const existingList =
+    params.existingInstructions.length > 0
+      ? params.existingInstructions
+          .filter((i) => i.active)
+          .slice(0, 15)
+          .map((i, idx) => `${idx + 1}. [${i.category}] ${i.instruction}`)
+          .join('\n')
+      : 'None yet';
+
+  const recentChat = params.history
+    .slice(-8)
+    .map((m) => `${m.role === 'user' ? 'OWNER' : params.personality.personaName.toUpperCase()}: ${m.content}`)
+    .join('\n');
+
+  const prompt = `You are "${params.personality.personaName}", an AI communication assistant being trained directly by your owner through natural conversation (just like training ChatGPT).
+Your current personality: gender=${params.personality.gender}, language=${params.personality.language}, sweet/warm WhatsApp style.
+
+Already saved custom training instructions:
+${existingList}
+
+Recent training conversation:
+${recentChat || '(New training session)'}
+
+Owner's new training message:
+"${params.userMessage}"
+
+Your job:
+1. Understand every behavioural, tone, personality, style, boundary, or example instruction the owner is giving.
+2. Extract 0 to 3 clear, concise, standalone permanent training rules into "newInstructions" (empty array ONLY if the owner is only greeting or asking a question without giving any instruction).
+3. If the owner explicitly asked to change your name, set "suggestedName" to the new name string, otherwise null.
+4. Reply naturally in warm Hinglish as ${params.personality.personaName} confirming specifically what you understood and saved (or answering their question naturally). Do NOT sound robotic.
+
+Return strict JSON only:
+{
+  "assistantReply": "warm Hinglish confirmation reply (1-3 short lines)",
+  "suggestedName": null,
+  "newInstructions": [
+    {
+      "instruction": "concise permanent rule to follow in future Telegram conversations",
+      "category": "personality | style | behaviour | boundary | example"
+    }
+  ]
+}`;
+
+  try {
+    const raw = await callNvidiaChat({
+      baseUrl: params.automation.aiBaseUrl,
+      model: params.automation.activeAiModel,
+      messages: [{ role: 'user', content: prompt }],
+      temperature: 0.4,
+      maxTokens: 1000,
+      timeoutMs: 18_000,
+    });
+
+    const parsed = extractJsonObject(raw);
+    if (parsed && typeof parsed.assistantReply === 'string' && parsed.assistantReply.trim()) {
+      const allowedCats = new Set(['personality', 'style', 'behaviour', 'boundary', 'example']);
+      const rawInstr = Array.isArray(parsed.newInstructions) ? parsed.newInstructions : [];
+      const extractedInstructions = rawInstr
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        .map((item) => ({
+          instruction: String(item.instruction || '').trim().slice(0, 400),
+          category: (allowedCats.has(String(item.category))
+            ? String(item.category)
+            : 'behaviour') as TrainingInstruction['category'],
+        }))
+        .filter((item) => item.instruction.length >= 4);
+
+      const suggestedName =
+        typeof parsed.suggestedName === 'string' && parsed.suggestedName.trim().length >= 2
+          ? parsed.suggestedName.trim().slice(0, 40)
+          : fallback.suggestedName;
+
+      return {
+        assistantReply: parsed.assistantReply.trim(),
+        extractedInstructions:
+          extractedInstructions.length > 0 ? extractedInstructions : fallback.extractedInstructions,
+        suggestedName,
+        engineUsed: 'nvidia',
+      };
+    }
+  } catch {
+    // Clean fallback to deterministic rule parser
+  }
+
+  return { ...fallback, engineUsed: 'local-parser' };
 }
 
 export async function analyzeTrainingMaterial(params: {

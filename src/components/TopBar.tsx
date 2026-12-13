@@ -4,6 +4,7 @@ import type { AutomationConfig, NavSection, TelegramAccountStatus } from '../typ
 
 interface TopBarProps {
   activeSection: NavSection;
+  assistantName: string;
   telegram: TelegramAccountStatus;
   automation: AutomationConfig;
   onOpenMobileNav: () => void;
@@ -13,9 +14,10 @@ interface TopBarProps {
 
 const SECTION_TITLES: Record<NavSection, string> = {
   overview: 'Main Dashboard',
+  'train-assistant': 'Train Your Assistant',
   telegram: 'Telegram MTProto Integration',
   monitor: 'Conversation Monitor & Decision Engine',
-  personality: 'Personality & Language Configuration',
+  personality: 'Personality Settings',
   training: 'Personality Training Centre',
   contacts: 'Contacts & Isolated Memory',
   media: 'Voice & Smart Link Libraries',
@@ -24,6 +26,7 @@ const SECTION_TITLES: Record<NavSection, string> = {
 
 export const TopBar: React.FC<TopBarProps> = ({
   activeSection,
+  assistantName,
   telegram,
   automation,
   onOpenMobileNav,
@@ -42,7 +45,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           <Menu className="h-4 w-4" />
         </button>
         <div className="flex items-center gap-2 text-sm min-w-0">
-          <span className="hidden sm:inline text-slate-400 whitespace-nowrap">Personal AI</span>
+          <span className="hidden sm:inline text-slate-400 whitespace-nowrap">{assistantName}</span>
           <span className="hidden sm:inline text-slate-300" aria-hidden="true">/</span>
           <h1 className="truncate font-display text-base font-semibold text-slate-900">
             {SECTION_TITLES[activeSection]}
