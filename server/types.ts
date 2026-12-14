@@ -77,6 +77,17 @@ export interface ContactRecord {
   flirtIntensity: number; // 30-100
   flirtResponseDelaySeconds: number; // min 15
   flirtUpdatedAt: string | null;
+  personalityMode: 'normal' | 'custom';
+  customPersonalityPrompt: string;
+  salesModeEnabled: boolean;
+  salesProductInstructions: string;
+  salesUpdatedAt: string | null;
+  avatarUrl: string | null;
+  onlineStatus: 'online' | 'recently' | 'offline' | 'unknown';
+  lastSeenAt: string | null;
+  unreadCount: number;
+  lastMessagePreview: string;
+  aiGuideCount?: number;
 }
 
 export interface MemoryItem {
@@ -203,6 +214,11 @@ export interface MessageRecord {
   matchedVoiceId: string | null;
   matchedLinkId: string | null;
   matchedProductId: string | null;
+  telegramMessageId: number | null;
+  readStatus: 'read' | 'unread';
+  processingStatus: 'none' | 'pending' | 'processing' | 'replied' | 'failed' | 'skipped';
+  processingError: string | null;
+  replyAttempts: number;
   createdAt: string;
 }
 
@@ -276,4 +292,47 @@ export interface TrainingChatMessage {
   extractedInstructionIds: string[];
   createdAt: string;
 }
+
+export interface ContactAiInstruction {
+  id: string;
+  contactId: string;
+  instruction: string;
+  category: 'tone' | 'boundary' | 'sales' | 'topic' | 'general';
+  active: boolean;
+  sourceMessageId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ContactAiGuideMessage {
+  id: string;
+  contactId: string;
+  role: 'user' | 'assistant';
+  content: string;
+  extractedInstructionIds: string[];
+  createdAt: string;
+}
+
+export interface PendingQueueSummary {
+  pendingMessages: number;
+  conversationsNeedingReplies: number;
+  successfullyReplied: number;
+  failedMessages: number;
+}
+
+export interface PortalAuthStatus {
+  authEnabled: boolean;
+  authenticated: boolean;
+  username: string | null;
+}
+
+export interface TelegramSyncResult {
+  syncedDialogs: number;
+  syncedMessages: number;
+  processedReplies: number;
+  queuedPendingApproval: number;
+  failedReplies: number;
+  floodWaitSeconds: number | null;
+}
+
 

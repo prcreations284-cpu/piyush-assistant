@@ -398,9 +398,21 @@ export function evaluateDecisionContext(input: DecisionInput): PreEvaluationPlan
 
   const matchedVoiceClip = matchVoiceClip(incomingText, voiceClips, personality.gender, detectedLanguage);
   const matchedLink = matchApprovedLink(incomingText, links);
-  const matchedProduct = isSensitive
+  let matchedProduct = isSensitive
     ? null
     : matchRelevantProduct(incomingText, products, contact, promotionSettings, now);
+  if (!matchedProduct && !isSensitive && contact.salesModeEnabled && contact.salesProductInstructions.trim()) {
+    const salesLower = contact.salesProductInstructions.toLowerCase();
+    matchedProduct =
+      products.find((p) => {
+        if (!p.active) return false;
+        const firstWord = p.name.toLowerCase().split(/\s+/)[0] || '';
+        return (
+          salesLower.includes(p.name.toLowerCase()) ||
+          (firstWord.length >= 3 && salesLower.includes(firstWord))
+        );
+      }) || null;
+  }
 
   // 1. Emergency stop or Manual Mode or Contact Manual Takeover
   if (automation.emergencyStopped) {

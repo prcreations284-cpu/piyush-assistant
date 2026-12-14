@@ -8,21 +8,32 @@ import {
   analyzeTrainingMaterial,
   generatePersonalAiReply,
   listNvidiaModels,
+  runContactAiGuideTurn,
   runConversationalTrainingTurn,
 } from './server/ai/nvidiaEngine.ts';
 import {
+  addContactAiGuideMessage,
+  addContactAiInstruction,
   addTrainingChatMessage,
   addTrainingInstruction,
+  clearContactAiGuideMessages,
+  clearContactAiInstructions,
   clearTrainingChatMessages,
   db,
+  deleteContactAiInstruction,
   deleteTrainingInstruction,
   getAutomationConfig,
   getContactById,
+  getPendingQueueSummaryFromDb,
   getPersonalityConfig,
+  getPortalAuthStatus,
   getUploadDir,
   getWeeklyPromotionSettings,
   initDatabase,
   listActivityLogs,
+  listAllMessages,
+  listContactAiGuideMessages,
+  listContactAiInstructions,
   listContacts,
   listLinks,
   listMemoriesForContact,
@@ -34,12 +45,19 @@ import {
   listTrainingInstructions,
   listVoiceClips,
   logActivity,
+  markContactMessagesRead,
+  markMessagesProcessingStatus,
   resetPersonalityToDefault,
   resetTrainingInstructions,
   restoreDefaultAssistantName,
+  revokePortalSession,
+  setupOrUpdatePortalPassword,
   updateAutomationConfig,
+  updateContactAiInstruction,
   updatePersonalityConfig,
   updateTrainingInstruction,
+  verifyPortalLogin,
+  verifyPortalSessionToken,
 } from './server/db.ts';
 import { evaluateDecisionContext } from './server/engine/decisionEngine.ts';
 import {
@@ -48,11 +66,21 @@ import {
   clampFlirtIntensity,
   splitWhatsAppStyleMessages,
 } from './server/engine/flirtyMode.ts';
+import {
+  identifyUnansweredIncomingBursts,
+  parseTelegramFloodWaitSeconds,
+} from './server/engine/pendingProcessor.ts';
 import { mtprotoService } from './server/telegram/mtprotoService.ts';
-import type { DecisionEvaluationResult, MessageRecord, TrainingInstruction } from './server/types.ts';
+import type {
+  ContactAiInstruction,
+  DecisionEvaluationResult,
+  MessageRecord,
+  TrainingInstruction,
+} from './server/types.ts';
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const contactPipelineQueues = new Map<string, Promise<void>>();
+const PORTAL_COOKIE_NAME = 'sakshi_portal_session';
 
 initDatabase();
 
@@ -68,6 +96,27 @@ const PORT = isProductionRuntime ? Number(process.env.PORT) || 3000 : 3000;
 
 app.use(express.json({ limit: '8mb' }));
 
+// Helper: Extract portal session token from Bearer header or cookie
+function extractPortalToken(req: Request): string | null {
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === 'string' && authHeader.toLowerCase().startsWith('bearer ')) {
+    const token = authHeader.slice(7).trim();
+    if (token) return token;
+  }
+  const cookieHeader = req.headers.cookie;
+  if (typeof cookieHeader === 'string' && cookieHeader.length > 0) {
+    for (const part of cookieHeader.split(';')) {
+      const idx = part.indexOf('=');
+      if (idx === -1) continue;
+      const k = part.slice(0, idx).trim();
+      if (k === PORTAL_COOKIE_NAME) {
+        return decodeURIComponent(part.slice(idx + 1).trim());
+      }
+    }
+  }
+  return null;
+}
+
 // Simple in-memory rate limiter for API protection
 const rateWindowMs = 60_000;
 const rateCounts = new Map<string, { count: number; resetAt: number }>();
@@ -80,13 +129,31 @@ app.use('/api', (req: Request, res: Response, next: NextFunction) => {
     return next();
   }
   entry.count += 1;
-  if (entry.count > 240) {
+  if (entry.count > 360) {
     return res.status(429).json({ error: 'Rate limit exceeded. Please wait briefly before retrying.' });
   }
   return next();
 });
 
-// Serve uploaded voice clips / screenshots safely
+// Portal Auth Gate (active only when portal password/ADMIN_BOOTSTRAP_PASSCODE is configured)
+app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+  if (
+    req.path === '/health' ||
+    req.path === '/auth/status' ||
+    req.path === '/auth/login' ||
+    req.path === '/auth/logout' ||
+    req.path === '/auth/setup'
+  ) {
+    return next();
+  }
+  const status = getPortalAuthStatus(extractPortalToken(req));
+  if (status.authEnabled && !status.authenticated) {
+    return res.status(401).json({ error: 'Portal authentication required. Please sign in.' });
+  }
+  return next();
+});
+
+// Serve uploaded voice clips / avatars safely
 const uploadDir = getUploadDir();
 app.use('/uploads', express.static(uploadDir));
 
@@ -99,13 +166,25 @@ const storage = multer.diskStorage({
 });
 const upload = multer({ storage, limits: { fileSize: 15 * 1024 * 1024 } });
 
-// Helper: Process an incoming message (either from real MTProto or Conversation Simulator)
+// Helper: Check hourly reply rate limit
+function countRepliesSentLastHour(): number {
+  const oneHourAgo = new Date(Date.now() - 1000 * 60 * 60).toISOString();
+  const row = db
+    .prepare("SELECT COUNT(*) as c FROM messages WHERE sender = 'ai' AND status = 'sent' AND created_at >= ?")
+    .get(oneHourAgo) as { c: number };
+  return row.c;
+}
+
+// Helper: Process an incoming message (either from real MTProto, Pending Sweep, or Conversation Simulator)
 async function processIncomingMessagePipeline(params: {
   contactId: string;
   incomingText: string;
   messageType?: MessageRecord['messageType'];
   telegramMessageId?: number;
   deliverViaTelegram?: boolean;
+  existingIncomingMessageIds?: string[];
+  existingIncomingMessage?: MessageRecord;
+  skipDelay?: boolean;
 }): Promise<{
   incomingMessage: MessageRecord;
   outgoingMessage: MessageRecord | null;
@@ -117,6 +196,72 @@ async function processIncomingMessagePipeline(params: {
     throw new Error('Contact not found.');
   }
 
+  // Prevent duplicate reply if this exact Telegram message ID was already replied
+  if (params.telegramMessageId && !params.existingIncomingMessage) {
+    const existingTgRow = db
+      .prepare('SELECT * FROM messages WHERE contact_id = ? AND telegram_message_id = ?')
+      .get(contact.id, params.telegramMessageId) as Record<string, unknown> | undefined;
+    if (existingTgRow && String(existingTgRow.processing_status) === 'replied') {
+      const personality = getPersonalityConfig();
+      const automation = getAutomationConfig();
+      const memories = listMemoriesForContact(contact.id);
+      const plan = evaluateDecisionContext({
+        incomingText: params.incomingText,
+        contact,
+        personality,
+        automation,
+        memories,
+        trainingExamples: [],
+        voiceClips: [],
+        links: [],
+        products: [],
+        promotionSettings: getWeeklyPromotionSettings(),
+      });
+      return {
+        incomingMessage: {
+          id: String(existingTgRow.id),
+          contactId: contact.id,
+          sender: 'contact',
+          content: String(existingTgRow.content),
+          messageType: existingTgRow.message_type as MessageRecord['messageType'],
+          mediaUrl: null,
+          replyToMessageId: null,
+          status: 'received',
+          decisionAction: 'ignore',
+          decisionReason: 'Duplicate Telegram message ID already processed.',
+          detectedLanguage: plan.detectedLanguage,
+          matchedVoiceId: null,
+          matchedLinkId: null,
+          matchedProductId: null,
+          telegramMessageId: params.telegramMessageId,
+          readStatus: 'read',
+          processingStatus: 'replied',
+          processingError: null,
+          replyAttempts: Number(existingTgRow.reply_attempts || 1),
+          createdAt: String(existingTgRow.created_at),
+        },
+        outgoingMessage: null,
+        evaluation: {
+          action: 'ignore',
+          reason: 'Duplicate Telegram message ID already replied.',
+          detectedLanguage: plan.detectedLanguage,
+          intent: plan.intent,
+          urgency: plan.urgency,
+          emotionalContext: plan.emotionalContext,
+          shouldReply: false,
+          delaySeconds: 0,
+          proposedReply: null,
+          matchedVoiceClip: null,
+          matchedLink: null,
+          matchedProduct: null,
+          usedMemories: memories,
+          usedTrainingExamples: [],
+          requiresAdminAttention: false,
+        },
+      };
+    }
+  }
+
   const personality = getPersonalityConfig();
   const automation = getAutomationConfig();
   const memories = listMemoriesForContact(contact.id);
@@ -126,6 +271,7 @@ async function processIncomingMessagePipeline(params: {
   const products = listProducts();
   const promotionSettings = getWeeklyPromotionSettings();
   const recentMessages = listMessages(contact.id);
+  const contactInstructions = listContactAiInstructions(contact.id);
 
   const plan = evaluateDecisionContext({
     incomingText: params.incomingText,
@@ -141,49 +287,76 @@ async function processIncomingMessagePipeline(params: {
   });
 
   const now = new Date().toISOString();
-  const incomingMsg: MessageRecord = {
-    id: `msg-${crypto.randomUUID().slice(0, 8)}`,
-    contactId: contact.id,
-    sender: 'contact',
-    content: params.incomingText,
-    messageType: params.messageType || 'text',
-    mediaUrl: null,
-    replyToMessageId: null,
-    status: 'received',
-    decisionAction: plan.action,
-    decisionReason: plan.reason,
-    detectedLanguage: plan.detectedLanguage,
-    matchedVoiceId: plan.matchedVoiceClip?.id ?? null,
-    matchedLinkId: plan.matchedLink?.id ?? null,
-    matchedProductId: plan.matchedProduct?.id ?? null,
-    createdAt: now,
-  };
+  let incomingMsg: MessageRecord;
+  const coveredIncomingIds = [...(params.existingIncomingMessageIds || [])];
 
-  db.prepare(`
-    INSERT INTO messages (
-      id, contact_id, sender, content, message_type, media_url, reply_to_message_id,
-      status, decision_action, decision_reason, detected_language, matched_voice_id,
-      matched_link_id, matched_product_id, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    incomingMsg.id,
-    incomingMsg.contactId,
-    incomingMsg.sender,
-    incomingMsg.content,
-    incomingMsg.messageType,
-    incomingMsg.mediaUrl,
-    incomingMsg.replyToMessageId,
-    incomingMsg.status,
-    incomingMsg.decisionAction,
-    incomingMsg.decisionReason,
-    incomingMsg.detectedLanguage,
-    incomingMsg.matchedVoiceId,
-    incomingMsg.matchedLinkId,
-    incomingMsg.matchedProductId,
-    incomingMsg.createdAt
-  );
+  if (params.existingIncomingMessage) {
+    incomingMsg = params.existingIncomingMessage;
+    if (!coveredIncomingIds.includes(incomingMsg.id)) {
+      coveredIncomingIds.push(incomingMsg.id);
+    }
+    markMessagesProcessingStatus(coveredIncomingIds, 'processing', null, false);
+  } else {
+    incomingMsg = {
+      id: `msg-${crypto.randomUUID().slice(0, 8)}`,
+      contactId: contact.id,
+      sender: 'contact',
+      content: params.incomingText,
+      messageType: params.messageType || 'text',
+      mediaUrl: null,
+      replyToMessageId: null,
+      status: 'received',
+      decisionAction: plan.action,
+      decisionReason: plan.reason,
+      detectedLanguage: plan.detectedLanguage,
+      matchedVoiceId: plan.matchedVoiceClip?.id ?? null,
+      matchedLinkId: plan.matchedLink?.id ?? null,
+      matchedProductId: plan.matchedProduct?.id ?? null,
+      telegramMessageId: params.telegramMessageId ?? null,
+      readStatus: params.deliverViaTelegram ? 'unread' : 'read',
+      processingStatus: plan.shouldCallAi ? 'processing' : 'skipped',
+      processingError: null,
+      replyAttempts: 0,
+      createdAt: now,
+    };
 
-  db.prepare('UPDATE contacts SET last_message_at = ? WHERE id = ?').run(now, contact.id);
+    db.prepare(`
+      INSERT INTO messages (
+        id, contact_id, sender, content, message_type, media_url, reply_to_message_id,
+        status, decision_action, decision_reason, detected_language, matched_voice_id,
+        matched_link_id, matched_product_id, telegram_message_id, read_status,
+        processing_status, processing_error, reply_attempts, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      incomingMsg.id,
+      incomingMsg.contactId,
+      incomingMsg.sender,
+      incomingMsg.content,
+      incomingMsg.messageType,
+      incomingMsg.mediaUrl,
+      incomingMsg.replyToMessageId,
+      incomingMsg.status,
+      incomingMsg.decisionAction,
+      incomingMsg.decisionReason,
+      incomingMsg.detectedLanguage,
+      incomingMsg.matchedVoiceId,
+      incomingMsg.matchedLinkId,
+      incomingMsg.matchedProductId,
+      incomingMsg.telegramMessageId,
+      incomingMsg.readStatus,
+      incomingMsg.processingStatus,
+      incomingMsg.processingError,
+      incomingMsg.replyAttempts,
+      incomingMsg.createdAt
+    );
+
+    coveredIncomingIds.push(incomingMsg.id);
+    db.prepare('UPDATE contacts SET last_message_at = ?, last_message_preview = ? WHERE id = ?').run(
+      now,
+      params.incomingText.slice(0, 160),
+      contact.id
+    );
+  }
 
   if (plan.isPromotionOptOut) {
     db.prepare('UPDATE contacts SET promotional_opt_in = 0 WHERE id = ?').run(contact.id);
@@ -212,116 +385,183 @@ async function processIncomingMessagePipeline(params: {
   let aiError: string | undefined;
 
   if (plan.shouldCallAi) {
-    try {
-      const trainingInstructions = listTrainingInstructions();
-      const generated = await generatePersonalAiReply({
-        incomingText: params.incomingText,
-        contact: {
-          ...contact,
-          flirtyModeEnabled: plan.flirtyModeActive,
-          flirtIntensity: plan.flirtIntensity,
-        },
-        personality,
-        automation,
-        memories,
-        recentMessages: [...recentMessages, incomingMsg],
-        plan,
-        trainingInstructions,
-      });
-      const rawReply = generated.replyText;
-      const bubbles = plan.flirtyModeActive
-        ? splitWhatsAppStyleMessages(rawReply)
-        : [rawReply.trim()].filter(Boolean);
-      proposedReply = bubbles.join('\n');
+    if (
+      params.deliverViaTelegram &&
+      plan.action !== 'request_approval' &&
+      countRepliesSentLastHour() >= Math.max(1, automation.maxRepliesPerHour)
+    ) {
+      const rateMsg = `Hourly rate limit (${automation.maxRepliesPerHour}/hr) reached; queued for retry.`;
+      markMessagesProcessingStatus(coveredIncomingIds, 'failed', rateMsg, true);
+      logActivity('automation', 'warning', `${contact.displayName}: ${rateMsg}`, contact.id);
+      aiError = rateMsg;
+    } else {
+      try {
+        const trainingInstructions = listTrainingInstructions();
+        const threadContext = params.existingIncomingMessage
+          ? recentMessages
+          : [...recentMessages, incomingMsg];
 
-      if (generated.extractedMemory) {
-        const memId = `m-${crypto.randomUUID().slice(0, 8)}`;
-        db.prepare(`
-          INSERT INTO memories (id, contact_id, memory_type, content, source, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?)
-        `).run(memId, contact.id, 'discussion', generated.extractedMemory, 'conversation', now, now);
-      }
+        const generated = await generatePersonalAiReply({
+          incomingText: params.incomingText,
+          contact: {
+            ...contact,
+            flirtyModeEnabled: plan.flirtyModeActive,
+            flirtIntensity: plan.flirtIntensity,
+          },
+          personality,
+          automation,
+          memories,
+          recentMessages: threadContext,
+          plan,
+          trainingInstructions,
+          contactInstructions,
+        });
+        const rawReply = generated.replyText;
+        const bubbles = plan.flirtyModeActive
+          ? splitWhatsAppStyleMessages(rawReply)
+          : [rawReply.trim()].filter(Boolean);
+        proposedReply = bubbles.join('\n');
 
-      const outStatus: MessageRecord['status'] =
-        plan.action === 'request_approval' ? 'pending_approval' : 'sent';
-
-      if (outStatus === 'sent' && params.deliverViaTelegram && mtprotoService.getStatus().connected) {
-        const delayMs = plan.flirtyModeActive
-          ? calculateNaturalFlirtDelayMs(contact.flirtResponseDelaySeconds, proposedReply)
-          : Math.max(0, plan.delaySeconds) * 1000;
-        if (delayMs > 0) {
-          await sleep(delayMs);
+        if (generated.extractedMemory) {
+          const memId = `m-${crypto.randomUUID().slice(0, 8)}`;
+          db.prepare(`
+            INSERT INTO memories (id, contact_id, memory_type, content, source, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+          `).run(memId, contact.id, 'discussion', generated.extractedMemory, 'conversation', now, now);
         }
 
-        const latestContact = getContactById(contact.id);
-        if (latestContact && !latestContact.manualTakeover && latestContact.automationAllowed) {
-          const toSend = bubbles.length > 0 ? bubbles : [proposedReply];
-          for (let i = 0; i < toSend.length; i++) {
-            if (i > 0) {
-              await sleep(2200 + Math.round(Math.random() * 1400));
+        const outStatus: MessageRecord['status'] =
+          plan.action === 'request_approval' ? 'pending_approval' : 'sent';
+
+        let sentTelegramMsgId: number | null = null;
+        let delivered = true;
+
+        if (outStatus === 'sent' && params.deliverViaTelegram && mtprotoService.getStatus().connected) {
+          if (!params.skipDelay) {
+            const delayMs = plan.flirtyModeActive
+              ? calculateNaturalFlirtDelayMs(contact.flirtResponseDelaySeconds, proposedReply)
+              : Math.max(0, plan.delaySeconds) * 1000;
+            if (delayMs > 0) {
+              await sleep(delayMs);
             }
-            await mtprotoService.sendMessage(
-              contact.telegramUserId,
-              toSend[i],
-              i === 0 ? params.telegramMessageId : undefined
-            );
+          }
+
+          const latestContact = getContactById(contact.id);
+          if (latestContact && !latestContact.manualTakeover && latestContact.automationAllowed) {
+            const toSend = bubbles.length > 0 ? bubbles : [proposedReply];
+            for (let i = 0; i < toSend.length; i++) {
+              if (i > 0) {
+                await sleep(2200 + Math.round(Math.random() * 1400));
+              }
+              const sendRes = await mtprotoService.sendMessage(
+                contact.telegramUserId,
+                toSend[i],
+                i === 0 ? params.telegramMessageId : undefined
+              );
+              if (i === 0 && sendRes.telegramMessageId) {
+                sentTelegramMsgId = sendRes.telegramMessageId;
+              }
+              if (!sendRes.sent) {
+                delivered = false;
+              }
+            }
+          } else {
+            delivered = false;
           }
         }
+
+        if (!delivered && params.deliverViaTelegram && outStatus === 'sent') {
+          markMessagesProcessingStatus(
+            coveredIncomingIds,
+            'failed',
+            'Telegram MTProto client unavailable or manual takeover active during send.',
+            true
+          );
+        } else {
+          const outTime = new Date(Date.now() + 50).toISOString();
+          outgoingMessage = {
+            id: `msg-${crypto.randomUUID().slice(0, 8)}`,
+            contactId: contact.id,
+            sender: 'ai',
+            content: proposedReply,
+            messageType: plan.matchedVoiceClip ? 'voice' : 'text',
+            mediaUrl: plan.matchedVoiceClip?.fileUrl || null,
+            replyToMessageId: incomingMsg.id,
+            status: outStatus,
+            decisionAction: plan.action,
+            decisionReason: plan.reason,
+            detectedLanguage: plan.detectedLanguage,
+            matchedVoiceId: plan.matchedVoiceClip?.id ?? null,
+            matchedLinkId: plan.matchedLink?.id ?? null,
+            matchedProductId: plan.matchedProduct?.id ?? null,
+            telegramMessageId: sentTelegramMsgId,
+            readStatus: 'read',
+            processingStatus: outStatus === 'pending_approval' ? 'pending' : 'replied',
+            processingError: null,
+            replyAttempts: 0,
+            createdAt: outTime,
+          };
+
+          db.prepare(`
+            INSERT INTO messages (
+              id, contact_id, sender, content, message_type, media_url, reply_to_message_id,
+              status, decision_action, decision_reason, detected_language, matched_voice_id,
+              matched_link_id, matched_product_id, telegram_message_id, read_status,
+              processing_status, processing_error, reply_attempts, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `).run(
+            outgoingMessage.id,
+            outgoingMessage.contactId,
+            outgoingMessage.sender,
+            outgoingMessage.content,
+            outgoingMessage.messageType,
+            outgoingMessage.mediaUrl,
+            outgoingMessage.replyToMessageId,
+            outgoingMessage.status,
+            outgoingMessage.decisionAction,
+            outgoingMessage.decisionReason,
+            outgoingMessage.detectedLanguage,
+            outgoingMessage.matchedVoiceId,
+            outgoingMessage.matchedLinkId,
+            outgoingMessage.matchedProductId,
+            outgoingMessage.telegramMessageId,
+            outgoingMessage.readStatus,
+            outgoingMessage.processingStatus,
+            outgoingMessage.processingError,
+            outgoingMessage.replyAttempts,
+            outgoingMessage.createdAt
+          );
+
+          markMessagesProcessingStatus(
+            coveredIncomingIds,
+            outStatus === 'pending_approval' ? 'pending' : 'replied',
+            null,
+            true
+          );
+
+          if (outStatus === 'sent') {
+            db.prepare('UPDATE contacts SET unread_count = 0, last_message_at = ?, last_message_preview = ? WHERE id = ?').run(
+              outTime,
+              proposedReply.slice(0, 160),
+              contact.id
+            );
+          }
+
+          logActivity(
+            'ai_decision',
+            outStatus === 'pending_approval' ? 'warning' : 'info',
+            `${outStatus === 'pending_approval' ? 'Queued assisted reply' : 'Generated reply'} for ${contact.displayName} (${plan.action}, ${plan.detectedLanguage}).`,
+            contact.id
+          );
+        }
+      } catch (err) {
+        aiError = (err as Error).message;
+        markMessagesProcessingStatus(coveredIncomingIds, 'failed', aiError, true);
+        logActivity('ai_decision', 'alert', `Pipeline reply failed for ${contact.displayName}: ${aiError}`, contact.id);
       }
-
-      outgoingMessage = {
-        id: `msg-${crypto.randomUUID().slice(0, 8)}`,
-        contactId: contact.id,
-        sender: 'ai',
-        content: proposedReply,
-        messageType: plan.matchedVoiceClip ? 'voice' : 'text',
-        mediaUrl: plan.matchedVoiceClip?.fileUrl || null,
-        replyToMessageId: incomingMsg.id,
-        status: outStatus,
-        decisionAction: plan.action,
-        decisionReason: plan.reason,
-        detectedLanguage: plan.detectedLanguage,
-        matchedVoiceId: plan.matchedVoiceClip?.id ?? null,
-        matchedLinkId: plan.matchedLink?.id ?? null,
-        matchedProductId: plan.matchedProduct?.id ?? null,
-        createdAt: new Date(Date.now() + 50).toISOString(),
-      };
-
-      db.prepare(`
-        INSERT INTO messages (
-          id, contact_id, sender, content, message_type, media_url, reply_to_message_id,
-          status, decision_action, decision_reason, detected_language, matched_voice_id,
-          matched_link_id, matched_product_id, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        outgoingMessage.id,
-        outgoingMessage.contactId,
-        outgoingMessage.sender,
-        outgoingMessage.content,
-        outgoingMessage.messageType,
-        outgoingMessage.mediaUrl,
-        outgoingMessage.replyToMessageId,
-        outgoingMessage.status,
-        outgoingMessage.decisionAction,
-        outgoingMessage.decisionReason,
-        outgoingMessage.detectedLanguage,
-        outgoingMessage.matchedVoiceId,
-        outgoingMessage.matchedLinkId,
-        outgoingMessage.matchedProductId,
-        outgoingMessage.createdAt
-      );
-
-      logActivity(
-        'ai_decision',
-        outStatus === 'pending_approval' ? 'warning' : 'info',
-        `${outStatus === 'pending_approval' ? 'Queued assisted reply' : 'Generated reply'} for ${contact.displayName} (${plan.action}, ${plan.detectedLanguage}).`,
-        contact.id
-      );
-    } catch (err) {
-      aiError = (err as Error).message;
-      logActivity('ai_decision', 'alert', `NVIDIA NIM evaluation failed: ${aiError}`, contact.id);
     }
   } else {
+    markMessagesProcessingStatus(coveredIncomingIds, 'skipped', plan.reason, false);
     logActivity('ai_decision', 'info', `Decision Engine: ${plan.action} for ${contact.displayName} — ${plan.reason}`, contact.id);
   }
 
@@ -356,6 +596,113 @@ async function processIncomingMessagePipeline(params: {
   };
 }
 
+let pendingSweepInFlight: Promise<{
+  processedReplies: number;
+  queuedPendingApproval: number;
+  failedReplies: number;
+  floodWaitSeconds: number | null;
+}> | null = null;
+
+async function processPendingMessagesSweep(options?: {
+  retryFailed?: boolean;
+}): Promise<{
+  processedReplies: number;
+  queuedPendingApproval: number;
+  failedReplies: number;
+  floodWaitSeconds: number | null;
+}> {
+  if (pendingSweepInFlight) return pendingSweepInFlight;
+
+  pendingSweepInFlight = (async () => {
+    let processedReplies = 0;
+    let queuedPendingApproval = 0;
+    let failedReplies = 0;
+    let floodWaitSeconds = mtprotoService.getFloodWaitRemainingSeconds();
+
+    if (floodWaitSeconds) {
+      return { processedReplies, queuedPendingApproval, failedReplies, floodWaitSeconds };
+    }
+
+    try {
+      const automation = getAutomationConfig();
+      if (automation.emergencyStopped || automation.operatingMode === 'manual') {
+        return { processedReplies, queuedPendingApproval, failedReplies, floodWaitSeconds: null };
+      }
+
+      if (options?.retryFailed) {
+        db.prepare(
+          "UPDATE messages SET processing_status = 'pending' WHERE sender = 'contact' AND processing_status = 'failed' AND COALESCE(reply_attempts, 0) < 4"
+        ).run();
+      }
+
+      const allMessages = listAllMessages();
+      const bursts = identifyUnansweredIncomingBursts(allMessages);
+      const isLiveTelegram = mtprotoService.getStatus().connected;
+
+      for (const burst of bursts) {
+        if (!burst.coveredMessageIds.length) continue;
+        // Skip bursts that already failed unless retryFailed was explicitly requested
+        if (
+          !options?.retryFailed &&
+          burst.latestIncomingMessage.processingStatus === 'failed'
+        ) {
+          continue;
+        }
+        // Only auto-process pending/failed messages (skip historical skipped ones)
+        if (burst.latestIncomingMessage.processingStatus === 'skipped') {
+          continue;
+        }
+
+        const contact = getContactById(burst.contactId);
+        if (!contact || contact.manualTakeover || !contact.automationAllowed) {
+          continue;
+        }
+
+        const prevTask = contactPipelineQueues.get(contact.id) || Promise.resolve();
+        const nextTask = prevTask
+          .catch(() => {})
+          .then(async () => {
+            const res = await processIncomingMessagePipeline({
+              contactId: contact.id,
+              incomingText: burst.combinedIncomingText,
+              telegramMessageId: burst.latestIncomingMessage.telegramMessageId ?? undefined,
+              deliverViaTelegram: isLiveTelegram,
+              existingIncomingMessageIds: burst.coveredMessageIds,
+              existingIncomingMessage: burst.latestIncomingMessage,
+              skipDelay: true,
+            });
+
+            if (res.aiError) {
+              failedReplies += 1;
+              const fw = parseTelegramFloodWaitSeconds(res.aiError);
+              if (fw) floodWaitSeconds = fw;
+            } else if (res.outgoingMessage?.status === 'pending_approval') {
+              queuedPendingApproval += 1;
+            } else if (res.outgoingMessage?.status === 'sent') {
+              processedReplies += 1;
+            }
+          });
+        contactPipelineQueues.set(contact.id, nextTask);
+        await nextTask;
+
+        if (floodWaitSeconds) break;
+        // Respect Telegram rate limits between consecutive contact replies
+        await sleep(1200);
+      }
+    } finally {
+      pendingSweepInFlight = null;
+    }
+
+    return { processedReplies, queuedPendingApproval, failedReplies, floodWaitSeconds };
+  })();
+
+  return pendingSweepInFlight;
+}
+
+mtprotoService.registerPendingSyncHandler(async () => {
+  await processPendingMessagesSweep();
+});
+
 // Wire real MTProto incoming messages into the pipeline (queued per contact to keep natural spacing)
 mtprotoService.registerIncomingHandler(async (payload) => {
   const existing = db
@@ -370,8 +717,10 @@ mtprotoService.registerIncomingHandler(async (payload) => {
         id, telegram_user_id, display_name, username, phone, relationship_category,
         language_override, automation_allowed, manual_takeover, custom_rule_action,
         reply_delay_seconds, promotional_opt_in, last_promoted_at, notes, last_message_at,
-        flirty_mode_enabled, flirt_intensity, flirt_response_delay_seconds, flirt_updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        flirty_mode_enabled, flirt_intensity, flirt_response_delay_seconds, flirt_updated_at,
+        personality_mode, custom_personality_prompt, sales_mode_enabled, sales_product_instructions,
+        sales_updated_at, avatar_url, online_status, last_seen_at, unread_count, last_message_preview
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       contactId,
       payload.telegramUserId,
@@ -387,11 +736,40 @@ mtprotoService.registerIncomingHandler(async (payload) => {
       0,
       null,
       'Auto-created from incoming MTProto private chat.',
-      new Date().toISOString(),
+      payload.createdAt || new Date().toISOString(),
       0,
       30,
       15,
-      null
+      null,
+      'normal',
+      '',
+      0,
+      '',
+      null,
+      payload.avatarUrl,
+      payload.onlineStatus,
+      payload.lastSeenAt,
+      1,
+      payload.text.slice(0, 160)
+    );
+  } else {
+    db.prepare(`
+      UPDATE contacts SET
+        display_name = ?,
+        username = CASE WHEN ? != '' THEN ? ELSE username END,
+        avatar_url = COALESCE(?, avatar_url),
+        online_status = ?,
+        last_seen_at = COALESCE(?, last_seen_at),
+        unread_count = COALESCE(unread_count, 0) + 1
+      WHERE id = ?
+    `).run(
+      payload.senderName,
+      payload.senderUsername,
+      payload.senderUsername,
+      payload.avatarUrl,
+      payload.onlineStatus,
+      payload.lastSeenAt,
+      contactId
     );
   }
 
@@ -402,6 +780,7 @@ mtprotoService.registerIncomingHandler(async (payload) => {
       processIncomingMessagePipeline({
         contactId: contactId!,
         incomingText: payload.text,
+        messageType: payload.messageType,
         telegramMessageId: payload.telegramMessageId,
         deliverViaTelegram: true,
       }).then(() => {})
@@ -411,6 +790,82 @@ mtprotoService.registerIncomingHandler(async (payload) => {
 });
 
 // ======================== API ROUTES ========================
+
+// Portal Authentication Routes (logout preserves ALL SQLite history, AI Guides, and Telegram sessions)
+app.get('/api/auth/status', (req, res) => {
+  res.json(getPortalAuthStatus(extractPortalToken(req)));
+});
+
+app.post('/api/auth/setup', (req, res) => {
+  const currentStatus = getPortalAuthStatus(extractPortalToken(req));
+  if (currentStatus.authEnabled && !currentStatus.authenticated) {
+    return res.status(401).json({ error: 'Sign in first before changing portal credentials.' });
+  }
+  const username = String(req.body?.username || 'owner').trim() || 'owner';
+  const password = String(req.body?.password || '').trim();
+  if (password.length < 4) {
+    return res.status(400).json({ error: 'Portal password must be at least 4 characters long.' });
+  }
+  setupOrUpdatePortalPassword(username, password);
+  const loginRes = verifyPortalLogin(username, password);
+  if (!loginRes.ok) {
+    return res.status(500).json({ error: 'Could not initialize portal session.' });
+  }
+  res.cookie(PORTAL_COOKIE_NAME, loginRes.token, {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'none',
+    partitioned: true,
+    maxAge: 1000 * 60 * 60 * 24 * 14,
+  });
+  logActivity('security', 'info', `Portal authentication enabled for ${loginRes.username}.`);
+  res.json({
+    authEnabled: true,
+    authenticated: true,
+    username: loginRes.username,
+    token: loginRes.token,
+  });
+});
+
+app.post('/api/auth/login', (req, res) => {
+  const status = getPortalAuthStatus(extractPortalToken(req));
+  if (!status.authEnabled) {
+    return res.json({ authEnabled: false, authenticated: true, username: null });
+  }
+  const username = String(req.body?.username || 'owner').trim();
+  const password = String(req.body?.password || '');
+  const result = verifyPortalLogin(username, password);
+  if (!result.ok) {
+    return res.status(401).json({ error: 'Invalid portal username or password.' });
+  }
+  res.cookie(PORTAL_COOKIE_NAME, result.token, {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'none',
+    partitioned: true,
+    maxAge: 1000 * 60 * 60 * 24 * 14,
+  });
+  logActivity('security', 'info', `Portal user ${result.username} signed in.`);
+  res.json({
+    authEnabled: true,
+    authenticated: true,
+    username: result.username,
+    token: result.token,
+  });
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  const token = extractPortalToken(req);
+  revokePortalSession(token);
+  res.clearCookie(PORTAL_COOKIE_NAME, {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'none',
+    partitioned: true,
+  });
+  logActivity('security', 'info', 'Portal session logged out (all conversations, AI Guides, and Telegram sessions preserved).');
+  res.json(getPortalAuthStatus(null));
+});
 
 app.get('/api/dashboard', (_req, res) => {
   const contacts = listContacts();
@@ -434,6 +889,7 @@ app.get('/api/dashboard', (_req, res) => {
       pendingApprovals: pendingCount.c,
       weeklyPromotionsSent: promoHist.filter((p) => new Date(p.createdAt).getTime() >= weekAgo).length,
     },
+    pendingSummary: getPendingQueueSummaryFromDb(),
     recentMessages: messages.slice(0, 12),
     pendingQueue: db
       .prepare(`
@@ -448,6 +904,23 @@ app.get('/api/dashboard', (_req, res) => {
     contacts,
     trainingInstructionsCount: listTrainingInstructions().filter((i) => i.active).length,
   });
+});
+
+app.get('/api/pending/stats', (_req, res) => {
+  res.json(getPendingQueueSummaryFromDb());
+});
+
+app.post('/api/pending/process', async (req, res) => {
+  try {
+    const retryFailed = Boolean(req.body?.retryFailed);
+    const sweep = await processPendingMessagesSweep({ retryFailed });
+    res.json({
+      ...sweep,
+      pendingSummary: getPendingQueueSummaryFromDb(),
+    });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
 });
 
 // Operating Mode & Emergency Stop Automation
@@ -684,6 +1157,28 @@ app.post('/api/telegram/disconnect', async (req, res) => {
   }
 });
 
+app.post('/api/telegram/sync', async (req, res) => {
+  try {
+    const syncRes = await mtprotoService.syncDialogsAndHistory({
+      dialogLimit: typeof req.body?.dialogLimit === 'number' ? req.body.dialogLimit : 35,
+      messageLimit: typeof req.body?.messageLimit === 'number' ? req.body.messageLimit : 25,
+    });
+    const sweepRes = await processPendingMessagesSweep({
+      retryFailed: Boolean(req.body?.retryFailed),
+    });
+    res.json({
+      syncedDialogs: syncRes.syncedDialogs,
+      syncedMessages: syncRes.syncedMessages,
+      processedReplies: sweepRes.processedReplies,
+      queuedPendingApproval: sweepRes.queuedPendingApproval,
+      failedReplies: sweepRes.failedReplies,
+      floodWaitSeconds: sweepRes.floodWaitSeconds ?? syncRes.floodWaitSeconds,
+    });
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message });
+  }
+});
+
 // Training Centre
 app.get('/api/training', (_req, res) => {
   res.json(listTrainingExamples());
@@ -809,6 +1304,13 @@ app.put('/api/contacts/:id', (req, res) => {
       req.body?.flirtIntensity !== undefined ||
       req.body?.flirtResponseDelaySeconds !== undefined;
 
+    const salesToggled =
+      req.body?.salesModeEnabled !== undefined &&
+      Boolean(req.body.salesModeEnabled) !== existing.salesModeEnabled;
+    const salesFieldTouched =
+      req.body?.salesModeEnabled !== undefined ||
+      req.body?.salesProductInstructions !== undefined;
+
     const nextFlirtEnabled = Boolean(next.flirtyModeEnabled);
     const nextFlirtIntensity = clampFlirtIntensity(next.flirtIntensity);
     const nextFlirtDelay = clampFlirtDelay(next.flirtResponseDelaySeconds);
@@ -816,12 +1318,22 @@ app.put('/api/contacts/:id', (req, res) => {
       ? new Date().toISOString()
       : existing.flirtUpdatedAt;
 
+    const nextPersonalityMode = next.personalityMode === 'custom' ? 'custom' : 'normal';
+    const nextCustomPersonalityPrompt = String(next.customPersonalityPrompt ?? existing.customPersonalityPrompt ?? '');
+    const nextSalesEnabled = Boolean(next.salesModeEnabled);
+    const nextSalesInstructions = String(next.salesProductInstructions ?? existing.salesProductInstructions ?? '');
+    const nextSalesUpdatedAt = salesFieldTouched
+      ? new Date().toISOString()
+      : existing.salesUpdatedAt;
+
     db.prepare(`
       UPDATE contacts SET
         display_name = ?, username = ?, relationship_category = ?, language_override = ?,
         automation_allowed = ?, manual_takeover = ?, custom_rule_action = ?,
         reply_delay_seconds = ?, promotional_opt_in = ?, notes = ?,
-        flirty_mode_enabled = ?, flirt_intensity = ?, flirt_response_delay_seconds = ?, flirt_updated_at = ?
+        flirty_mode_enabled = ?, flirt_intensity = ?, flirt_response_delay_seconds = ?, flirt_updated_at = ?,
+        personality_mode = ?, custom_personality_prompt = ?,
+        sales_mode_enabled = ?, sales_product_instructions = ?, sales_updated_at = ?
       WHERE id = ?
     `).run(
       next.displayName,
@@ -838,6 +1350,11 @@ app.put('/api/contacts/:id', (req, res) => {
       nextFlirtIntensity,
       nextFlirtDelay,
       nextFlirtUpdatedAt,
+      nextPersonalityMode,
+      nextCustomPersonalityPrompt,
+      nextSalesEnabled ? 1 : 0,
+      nextSalesInstructions,
+      nextSalesUpdatedAt,
       req.params.id
     );
 
@@ -846,6 +1363,13 @@ app.put('/api/contacts/:id', (req, res) => {
         'automation',
         'info',
         `❤️ Flirty Mode turned ${nextFlirtEnabled ? 'ON' : 'OFF'} for ${next.displayName} (Intensity: ${nextFlirtIntensity}%, Min Delay: ${nextFlirtDelay}s).`,
+        req.params.id
+      );
+    } else if (salesToggled || salesFieldTouched) {
+      logActivity(
+        'promotion',
+        'info',
+        `Sales Mode ${nextSalesEnabled ? 'ON' : 'OFF'} updated for ${next.displayName}.`,
         req.params.id
       );
     } else if (flirtFieldTouched) {
@@ -863,6 +1387,160 @@ app.put('/api/contacts/:id', (req, res) => {
   } catch (err) {
     res.status(400).json({ error: (err as Error).message });
   }
+});
+
+// Per-Contact Isolated AI Guide (ChatGPT-style instruction box per user)
+app.get('/api/contacts/:id/guide', (req, res) => {
+  const contact = getContactById(req.params.id);
+  if (!contact) return res.status(404).json({ error: 'Contact not found.' });
+  res.json({
+    contact,
+    instructions: listContactAiInstructions(contact.id),
+    chatMessages: listContactAiGuideMessages(contact.id, contact.displayName),
+  });
+});
+
+app.post('/api/contacts/:id/guide/chat', async (req, res) => {
+  try {
+    const contact = getContactById(req.params.id);
+    if (!contact) return res.status(404).json({ error: 'Contact not found.' });
+
+    const message = String(req.body?.message || '').trim();
+    if (!message) {
+      return res.status(400).json({ error: 'Please type an instruction or message for this user.' });
+    }
+
+    const personality = getPersonalityConfig();
+    const automation = getAutomationConfig();
+    const existingInstructions = listContactAiInstructions(contact.id);
+    const history = listContactAiGuideMessages(contact.id, contact.displayName);
+
+    const userMsg = addContactAiGuideMessage(contact.id, 'user', message, []);
+    const turn = await runContactAiGuideTurn({
+      userMessage: message,
+      contact,
+      history,
+      existingInstructions,
+      personality,
+      automation,
+    });
+
+    if (turn.shouldClearInstructions) {
+      clearContactAiInstructions(contact.id);
+    }
+
+    const createdIds: string[] = [];
+    for (const item of turn.extractedInstructions) {
+      const created = addContactAiInstruction(contact.id, item.instruction, item.category, userMsg.id);
+      createdIds.push(created.id);
+    }
+
+    if (createdIds.length > 0) {
+      db.prepare('UPDATE contact_ai_guide_messages SET extracted_instruction_ids = ? WHERE id = ?').run(
+        JSON.stringify(createdIds),
+        userMsg.id
+      );
+    }
+
+    if (turn.shouldEnableSalesMode || turn.shouldDisableSalesMode) {
+      db.prepare('UPDATE contacts SET sales_mode_enabled = ?, sales_updated_at = ? WHERE id = ?').run(
+        turn.shouldEnableSalesMode ? 1 : 0,
+        new Date().toISOString(),
+        contact.id
+      );
+    }
+    if (turn.shouldEnableFlirtyMode || turn.shouldDisableFlirtyMode) {
+      db.prepare('UPDATE contacts SET flirty_mode_enabled = ?, flirt_updated_at = ? WHERE id = ?').run(
+        turn.shouldEnableFlirtyMode ? 1 : 0,
+        new Date().toISOString(),
+        contact.id
+      );
+    }
+
+    addContactAiGuideMessage(contact.id, 'assistant', turn.assistantReply, createdIds);
+    logActivity(
+      'training',
+      'info',
+      `Updated isolated AI Guide for ${contact.displayName} (+${createdIds.length} rule${createdIds.length === 1 ? '' : 's'}).`,
+      contact.id
+    );
+
+    res.json({
+      contact: getContactById(contact.id),
+      instructions: listContactAiInstructions(contact.id),
+      chatMessages: listContactAiGuideMessages(contact.id, contact.displayName),
+      engineUsed: turn.engineUsed,
+    });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+app.post('/api/contacts/:id/guide/instructions', (req, res) => {
+  const contact = getContactById(req.params.id);
+  if (!contact) return res.status(404).json({ error: 'Contact not found.' });
+  const instruction = String(req.body?.instruction || '').trim();
+  const category = (req.body?.category || 'general') as ContactAiInstruction['category'];
+  if (!instruction) {
+    return res.status(400).json({ error: 'Instruction text is required.' });
+  }
+  addContactAiInstruction(contact.id, instruction, category, null);
+  logActivity('training', 'info', `Added AI Guide instruction for ${contact.displayName}.`, contact.id);
+  res.status(201).json({
+    contact: getContactById(contact.id),
+    instructions: listContactAiInstructions(contact.id),
+  });
+});
+
+app.put('/api/contacts/:id/guide/instructions/:instructionId', (req, res) => {
+  const contact = getContactById(req.params.id);
+  if (!contact) return res.status(404).json({ error: 'Contact not found.' });
+  const updated = updateContactAiInstruction(contact.id, req.params.instructionId, {
+    instruction: typeof req.body?.instruction === 'string' ? req.body.instruction : undefined,
+    category: req.body?.category,
+    active: typeof req.body?.active === 'boolean' ? req.body.active : undefined,
+  });
+  if (!updated) return res.status(404).json({ error: 'Instruction not found for this contact.' });
+  res.json({
+    contact: getContactById(contact.id),
+    instructions: listContactAiInstructions(contact.id),
+  });
+});
+
+app.delete('/api/contacts/:id/guide/instructions/:instructionId', (req, res) => {
+  const contact = getContactById(req.params.id);
+  if (!contact) return res.status(404).json({ error: 'Contact not found.' });
+  deleteContactAiInstruction(contact.id, req.params.instructionId);
+  res.json({
+    contact: getContactById(contact.id),
+    instructions: listContactAiInstructions(contact.id),
+  });
+});
+
+app.post('/api/contacts/:id/guide/reset', (req, res) => {
+  const contact = getContactById(req.params.id);
+  if (!contact) return res.status(404).json({ error: 'Contact not found.' });
+  const clearInstructions = req.body?.clearInstructions !== false;
+  const clearChat = req.body?.clearChat !== false;
+  if (clearInstructions) clearContactAiInstructions(contact.id);
+  if (clearChat) clearContactAiGuideMessages(contact.id, contact.displayName);
+  logActivity('training', 'info', `Cleared AI Guide settings for ${contact.displayName}.`, contact.id);
+  res.json({
+    contact: getContactById(contact.id),
+    instructions: listContactAiInstructions(contact.id),
+    chatMessages: listContactAiGuideMessages(contact.id, contact.displayName),
+  });
+});
+
+app.get('/api/contacts/:id/history', (req, res) => {
+  const contact = getContactById(req.params.id);
+  if (!contact) return res.status(404).json({ error: 'Contact not found.' });
+  res.json({
+    contact,
+    messages: listMessages(contact.id),
+    instructions: listContactAiInstructions(contact.id),
+    memories: listMemoriesForContact(contact.id),
+  });
 });
 
 app.get('/api/contacts/:id/memories', (req, res) => {
@@ -1063,11 +1741,22 @@ app.put('/api/promotions/settings', (req, res) => {
 app.get('/api/conversations/:contactId', (req, res) => {
   const contact = getContactById(req.params.contactId);
   if (!contact) return res.status(404).json({ error: 'Contact not found.' });
+  if (req.query.markRead === '1') {
+    markContactMessagesRead(contact.id);
+  }
   res.json({
-    contact,
+    contact: getContactById(contact.id) || contact,
     messages: listMessages(contact.id),
     memories: listMemoriesForContact(contact.id),
+    instructions: listContactAiInstructions(contact.id),
   });
+});
+
+app.post('/api/conversations/:contactId/mark-read', (req, res) => {
+  const contact = getContactById(req.params.contactId);
+  if (!contact) return res.status(404).json({ error: 'Contact not found.' });
+  markContactMessagesRead(contact.id);
+  res.json({ contact: getContactById(contact.id) });
 });
 
 app.post('/api/conversations/:contactId/manual-reply', async (req, res) => {
@@ -1078,17 +1767,46 @@ app.post('/api/conversations/:contactId/manual-reply', async (req, res) => {
 
   const now = new Date().toISOString();
   const msgId = `msg-${crypto.randomUUID().slice(0, 8)}`;
+  let sentTgMsgId: number | null = null;
   if (mtprotoService.getStatus().connected) {
-    await mtprotoService.sendMessage(contact.telegramUserId, content);
+    const sendRes = await mtprotoService.sendMessage(contact.telegramUserId, content);
+    sentTgMsgId = sendRes.telegramMessageId;
   }
   db.prepare(`
     INSERT INTO messages (
       id, contact_id, sender, content, message_type, media_url, reply_to_message_id,
       status, decision_action, decision_reason, detected_language, matched_voice_id,
-      matched_link_id, matched_product_id, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(msgId, contact.id, 'owner', content, 'text', null, null, 'sent', 'transfer_manual', 'Sent manually by account owner.', null, null, null, null, now);
-  db.prepare('UPDATE contacts SET last_message_at = ? WHERE id = ?').run(now, contact.id);
+      matched_link_id, matched_product_id, telegram_message_id, read_status,
+      processing_status, processing_error, reply_attempts, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    msgId,
+    contact.id,
+    'owner',
+    content,
+    'text',
+    null,
+    null,
+    'sent',
+    'transfer_manual',
+    'Sent manually by account owner.',
+    null,
+    null,
+    null,
+    null,
+    sentTgMsgId,
+    'read',
+    'replied',
+    null,
+    0,
+    now
+  );
+  db.prepare("UPDATE messages SET processing_status = 'replied', read_status = 'read' WHERE contact_id = ? AND sender = 'contact' AND processing_status IN ('pending', 'failed', 'processing')").run(contact.id);
+  db.prepare('UPDATE contacts SET last_message_at = ?, last_message_preview = ?, unread_count = 0 WHERE id = ?').run(
+    now,
+    content.slice(0, 160),
+    contact.id
+  );
   logActivity('telegram', 'info', `Owner sent manual reply to ${contact.displayName}.`, contact.id);
   res.json(listMessages(contact.id));
 });
@@ -1102,11 +1820,24 @@ app.post('/api/messages/:id/approve', async (req, res) => {
   const saveAsTraining = Boolean(req.body?.saveAsTraining);
   const scope = req.body?.scope || 'contact';
 
+  let sentTgMsgId: number | null = null;
   if (contact && mtprotoService.getStatus().connected) {
-    await mtprotoService.sendMessage(contact.telegramUserId, editedContent);
+    const sendRes = await mtprotoService.sendMessage(contact.telegramUserId, editedContent);
+    sentTgMsgId = sendRes.telegramMessageId;
   }
 
-  db.prepare("UPDATE messages SET content = ?, status = 'sent' WHERE id = ?").run(editedContent, req.params.id);
+  db.prepare("UPDATE messages SET content = ?, status = 'sent', processing_status = 'replied', telegram_message_id = COALESCE(?, telegram_message_id) WHERE id = ?").run(
+    editedContent,
+    sentTgMsgId,
+    req.params.id
+  );
+  if (contact) {
+    db.prepare("UPDATE messages SET processing_status = 'replied', read_status = 'read' WHERE contact_id = ? AND sender = 'contact' AND processing_status IN ('pending', 'failed', 'processing')").run(contact.id);
+    db.prepare('UPDATE contacts SET unread_count = 0, last_message_preview = ? WHERE id = ?').run(
+      editedContent.slice(0, 160),
+      contact.id
+    );
+  }
 
   if (saveAsTraining && contact) {
     const replyToId = row.reply_to_message_id ? String(row.reply_to_message_id) : null;

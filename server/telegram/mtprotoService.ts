@@ -1,8 +1,19 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { Api, TelegramClient } from 'telegram';
 import { NewMessage, type NewMessageEvent } from 'telegram/events/index.js';
 import { StringSession } from 'telegram/sessions/index.js';
-import { db, decryptSecret, encryptSecret, logActivity } from '../db.ts';
-import type { TelegramAccountStatus } from '../types.ts';
+import {
+  db,
+  decryptSecret,
+  encryptSecret,
+  getAvatarDir,
+  logActivity,
+  upsertTelegramSyncedMessage,
+} from '../db.ts';
+import { parseTelegramFloodWaitSeconds } from '../engine/pendingProcessor.ts';
+import type { ContactRecord, MessageRecord, TelegramAccountStatus } from '../types.ts';
 
 type IncomingMessageHandler = (payload: {
   telegramUserId: string;
@@ -10,10 +21,50 @@ type IncomingMessageHandler = (payload: {
   senderUsername: string;
   text: string;
   telegramMessageId: number;
+  messageType: MessageRecord['messageType'];
+  avatarUrl: string | null;
+  onlineStatus: ContactRecord['onlineStatus'];
+  lastSeenAt: string | null;
+  createdAt: string;
 }) => Promise<void>;
+
+type PendingSyncHandler = () => Promise<void>;
 
 const WATCHDOG_INTERVAL_MS = 15_000;
 const KEEPALIVE_INTERVAL_MS = 45_000;
+const DIALOG_SYNC_INTERVAL_MS = 90_000;
+const RECENT_UNREAD_FALLBACK_MS = 1000 * 60 * 60 * 48;
+
+function extractUserOnlineStatus(user: Api.User): {
+  onlineStatus: ContactRecord['onlineStatus'];
+  lastSeenAt: string | null;
+} {
+  const status = user.status as unknown as { className?: string; wasOnline?: number } | undefined;
+  if (!status || !status.className) {
+    return { onlineStatus: 'unknown', lastSeenAt: null };
+  }
+  if (status.className === 'UserStatusOnline') {
+    return { onlineStatus: 'online', lastSeenAt: new Date().toISOString() };
+  }
+  if (status.className === 'UserStatusRecently') {
+    return { onlineStatus: 'recently', lastSeenAt: null };
+  }
+  if (status.className === 'UserStatusOffline' && typeof status.wasOnline === 'number') {
+    return {
+      onlineStatus: 'offline',
+      lastSeenAt: new Date(status.wasOnline * 1000).toISOString(),
+    };
+  }
+  return { onlineStatus: 'offline', lastSeenAt: null };
+}
+
+function detectTelegramMessageType(msg: Api.Message): MessageRecord['messageType'] {
+  if (msg.fwdFrom) return 'forwarded';
+  if (msg.voice) return 'voice';
+  if (msg.photo) return 'image';
+  if (msg.document || msg.media) return 'document';
+  return 'text';
+}
 
 class MtprotoService {
   private client: TelegramClient | null = null;
@@ -24,13 +75,27 @@ class MtprotoService {
   private pendingPhoneCodeHash: string | null = null;
   private lastError: string | null = null;
   private onIncomingHandler: IncomingMessageHandler | null = null;
+  private onPendingSyncHandler: PendingSyncHandler | null = null;
   private manualDisconnect = false;
   private reconnectInFlight: Promise<boolean> | null = null;
+  private syncInFlight: Promise<{ syncedDialogs: number; syncedMessages: number; floodWaitSeconds: number | null }> | null = null;
   private watchdogTimer: ReturnType<typeof setInterval> | null = null;
   private lastKeepaliveAt = 0;
+  private lastDialogSyncAt = 0;
+  private floodWaitUntilMs = 0;
 
   public registerIncomingHandler(handler: IncomingMessageHandler): void {
     this.onIncomingHandler = handler;
+  }
+
+  public registerPendingSyncHandler(handler: PendingSyncHandler): void {
+    this.onPendingSyncHandler = handler;
+  }
+
+  public getFloodWaitRemainingSeconds(): number | null {
+    const remainingMs = this.floodWaitUntilMs - Date.now();
+    if (remainingMs <= 0) return null;
+    return Math.ceil(remainingMs / 1000);
   }
 
   private maskPhone(phone: string | null): string | null {
@@ -104,6 +169,298 @@ class MtprotoService {
     }
   }
 
+  private async maybeCacheAvatar(entity: Api.User): Promise<string | null> {
+    if (!this.client || !entity.photo) return null;
+    const safeId = String(entity.id).replace(/[^a-zA-Z0-9_-]/g, '');
+    if (!safeId) return null;
+    const avatarDir = getAvatarDir();
+    const filename = `tg_${safeId}.jpg`;
+    const filePath = path.resolve(avatarDir, filename);
+    if (!filePath.startsWith(avatarDir)) return null;
+
+    try {
+      if (fs.existsSync(filePath)) {
+        const stat = fs.statSync(filePath);
+        if (Date.now() - stat.mtimeMs < 1000 * 60 * 60 * 24) {
+          return `/uploads/avatars/${filename}`;
+        }
+      }
+      const downloaded = await this.client.downloadProfilePhoto(entity, { isBig: false });
+      if (downloaded && Buffer.isBuffer(downloaded) && downloaded.length > 0) {
+        fs.writeFileSync(filePath, downloaded);
+        return `/uploads/avatars/${filename}`;
+      }
+    } catch {
+      // Ignore missing/private profile photo errors
+    }
+    return fs.existsSync(filePath) ? `/uploads/avatars/${filename}` : null;
+  }
+
+  private upsertSyncedContact(params: {
+    telegramUserId: string;
+    displayName: string;
+    username: string;
+    avatarUrl: string | null;
+    onlineStatus: ContactRecord['onlineStatus'];
+    lastSeenAt: string | null;
+    unreadCount: number;
+    lastMessageAt: string;
+    lastMessagePreview: string;
+  }): string {
+    const existing = db
+      .prepare('SELECT id, avatar_url, last_message_at FROM contacts WHERE telegram_user_id = ?')
+      .get(params.telegramUserId) as
+      | { id: string; avatar_url: string | null; last_message_at: string }
+      | undefined;
+
+    if (existing) {
+      const nextLastAt =
+        new Date(params.lastMessageAt).getTime() > new Date(existing.last_message_at).getTime()
+          ? params.lastMessageAt
+          : existing.last_message_at;
+      db.prepare(`
+        UPDATE contacts SET
+          display_name = ?,
+          username = CASE WHEN ? != '' THEN ? ELSE username END,
+          avatar_url = COALESCE(?, avatar_url),
+          online_status = ?,
+          last_seen_at = COALESCE(?, last_seen_at),
+          unread_count = ?,
+          last_message_at = ?,
+          last_message_preview = CASE WHEN ? != '' THEN ? ELSE last_message_preview END
+        WHERE id = ?
+      `).run(
+        params.displayName,
+        params.username,
+        params.username,
+        params.avatarUrl,
+        params.onlineStatus,
+        params.lastSeenAt,
+        params.unreadCount,
+        nextLastAt,
+        params.lastMessagePreview,
+        params.lastMessagePreview,
+        existing.id
+      );
+      return existing.id;
+    }
+
+    const contactId = `c-${crypto.randomUUID().slice(0, 8)}`;
+    db.prepare(`
+      INSERT INTO contacts (
+        id, telegram_user_id, display_name, username, phone, relationship_category,
+        language_override, automation_allowed, manual_takeover, custom_rule_action,
+        reply_delay_seconds, promotional_opt_in, last_promoted_at, notes, last_message_at,
+        flirty_mode_enabled, flirt_intensity, flirt_response_delay_seconds, flirt_updated_at,
+        personality_mode, custom_personality_prompt, sales_mode_enabled, sales_product_instructions,
+        sales_updated_at, avatar_url, online_status, last_seen_at, unread_count, last_message_preview
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      contactId,
+      params.telegramUserId,
+      params.displayName,
+      params.username,
+      'Hidden',
+      'New Contact',
+      'auto',
+      1,
+      0,
+      'auto',
+      8,
+      0,
+      null,
+      'Synced automatically from personal Telegram MTProto account.',
+      params.lastMessageAt,
+      0,
+      30,
+      15,
+      null,
+      'normal',
+      '',
+      0,
+      '',
+      null,
+      params.avatarUrl,
+      params.onlineStatus,
+      params.lastSeenAt,
+      params.unreadCount,
+      params.lastMessagePreview
+    );
+    return contactId;
+  }
+
+  public async syncDialogsAndHistory(options?: {
+    dialogLimit?: number;
+    messageLimit?: number;
+  }): Promise<{ syncedDialogs: number; syncedMessages: number; floodWaitSeconds: number | null }> {
+    const remainingFlood = this.getFloodWaitRemainingSeconds();
+    if (remainingFlood) {
+      return { syncedDialogs: 0, syncedMessages: 0, floodWaitSeconds: remainingFlood };
+    }
+    if (!this.client || !this.client.connected || this.authStep !== 'connected') {
+      const ok = await this.ensureConnected();
+      if (!ok || !this.client) {
+        return { syncedDialogs: 0, syncedMessages: 0, floodWaitSeconds: null };
+      }
+    }
+    if (this.syncInFlight) {
+      return this.syncInFlight;
+    }
+
+    const dialogLimit = Math.min(80, Math.max(5, options?.dialogLimit ?? 30));
+    const messageLimit = Math.min(50, Math.max(5, options?.messageLimit ?? 20));
+
+    this.syncInFlight = (async () => {
+      let syncedDialogs = 0;
+      let syncedMessages = 0;
+      let floodWaitSeconds: number | null = null;
+      this.lastDialogSyncAt = Date.now();
+
+      try {
+        const dialogs = await this.client!.getDialogs({ limit: dialogLimit });
+
+        for (const dialog of dialogs) {
+          if (!dialog.isUser || !dialog.entity) continue;
+          const entity = dialog.entity as Api.User;
+          if (entity.bot || entity.deleted || entity.self) continue;
+
+          const telegramUserId = String(entity.id);
+          const displayName =
+            [entity.firstName, entity.lastName].filter(Boolean).join(' ') ||
+            (entity.username ? `@${entity.username}` : 'Telegram Contact');
+          const username = entity.username ? `@${entity.username}` : '';
+          const { onlineStatus, lastSeenAt } = extractUserOnlineStatus(entity);
+          const unreadCount = Math.max(0, Number(dialog.unreadCount || 0));
+          const readInboxMaxId = Number((dialog.dialog as { readInboxMaxId?: number } | undefined)?.readInboxMaxId || 0);
+
+          const avatarUrl = await this.maybeCacheAvatar(entity);
+
+          let rawMessages: Api.Message[] = [];
+          try {
+            const fetched = await this.client!.getMessages(entity, { limit: messageLimit });
+            rawMessages = Array.from(fetched);
+          } catch (msgErr) {
+            const fw = parseTelegramFloodWaitSeconds(String((msgErr as Error)?.message || msgErr || ''));
+            if (fw) {
+              this.floodWaitUntilMs = Date.now() + fw * 1000;
+              floodWaitSeconds = fw;
+              break;
+            }
+            continue;
+          }
+
+          const chronological = [...rawMessages].reverse();
+          const lastMsg = chronological[chronological.length - 1];
+          const lastMsgDateIso =
+            lastMsg?.date
+              ? new Date(lastMsg.date * 1000).toISOString()
+              : new Date().toISOString();
+          const lastPreview = lastMsg
+            ? (lastMsg.message || '').trim() || `[${detectTelegramMessageType(lastMsg).toUpperCase()}]`
+            : '';
+
+          const contactId = this.upsertSyncedContact({
+            telegramUserId,
+            displayName,
+            username,
+            avatarUrl,
+            onlineStatus,
+            lastSeenAt,
+            unreadCount,
+            lastMessageAt: lastMsgDateIso,
+            lastMessagePreview: lastPreview,
+          });
+
+          // Track latest outgoing message ID so historical answered messages are marked replied
+          let maxOutMsgId = 0;
+          for (const m of chronological) {
+            if (m.out && typeof m.id === 'number' && m.id > maxOutMsgId) {
+              maxOutMsgId = m.id;
+            }
+          }
+
+          for (const m of chronological) {
+            if (!m || typeof m.id !== 'number') continue;
+            const msgType = detectTelegramMessageType(m);
+            const content =
+              (m.message || '').trim() ||
+              (msgType !== 'text' ? `[${msgType.toUpperCase()} attachment]` : '');
+            if (!content) continue;
+
+            const createdAtIso = m.date
+              ? new Date(m.date * 1000).toISOString()
+              : new Date().toISOString();
+            const isIncoming = !m.out;
+            const isUnread = isIncoming && (readInboxMaxId > 0 ? m.id > readInboxMaxId : unreadCount > 0);
+            const isRecent = Date.now() - new Date(createdAtIso).getTime() <= RECENT_UNREAD_FALLBACK_MS;
+
+            let processingStatus: MessageRecord['processingStatus'] = 'none';
+            if (isIncoming) {
+              if (m.id <= maxOutMsgId) {
+                processingStatus = 'replied';
+              } else if (isUnread || isRecent) {
+                processingStatus = 'pending';
+              } else {
+                processingStatus = 'skipped';
+              }
+            }
+
+            const upserted = upsertTelegramSyncedMessage({
+              contactId,
+              telegramMessageId: m.id,
+              sender: isIncoming ? 'contact' : 'owner',
+              content,
+              messageType: msgType,
+              mediaUrl: null,
+              status: isIncoming ? 'received' : 'sent',
+              readStatus: isUnread ? 'unread' : 'read',
+              processingStatus,
+              createdAt: createdAtIso,
+            });
+            if (upserted.inserted) {
+              syncedMessages += 1;
+            }
+          }
+
+          syncedDialogs += 1;
+        }
+      } catch (err) {
+        const msg = String((err as Error)?.message || err || '');
+        const fw = parseTelegramFloodWaitSeconds(msg);
+        if (fw) {
+          this.floodWaitUntilMs = Date.now() + fw * 1000;
+          floodWaitSeconds = fw;
+          logActivity('telegram', 'warning', `Telegram FloodWait triggered during sync: waiting ${fw}s.`);
+        } else {
+          logActivity('telegram', 'warning', `Telegram dialog sync notice: ${msg}`);
+        }
+      } finally {
+        this.syncInFlight = null;
+      }
+
+      return { syncedDialogs, syncedMessages, floodWaitSeconds };
+    })();
+
+    return this.syncInFlight;
+  }
+
+  private triggerSyncAndPendingSweep(): void {
+    this.syncDialogsAndHistory()
+      .then(async (res) => {
+        if (res.syncedDialogs > 0 || res.syncedMessages > 0) {
+          logActivity(
+            'telegram',
+            'info',
+            `Synced ${res.syncedDialogs} Telegram dialog(s) and ${res.syncedMessages} new message(s).`
+          );
+        }
+        if (this.onPendingSyncHandler) {
+          await this.onPendingSyncHandler();
+        }
+      })
+      .catch(() => {});
+  }
+
   private async maintainConnection(): Promise<void> {
     if (this.manualDisconnect) return;
     if (this.authStep === 'awaiting_code' || this.authStep === 'awaiting_password') return;
@@ -128,9 +485,13 @@ class MtprotoService {
           await this.disconnect(true);
           return;
         }
-        // Trigger immediate reconnect on failed keepalive without dropping session
         await this.ensureConnected();
+        return;
       }
+    }
+
+    if (now - this.lastDialogSyncAt >= DIALOG_SYNC_INTERVAL_MS && !this.getFloodWaitRemainingSeconds()) {
+      this.triggerSyncAndPendingSweep();
     }
   }
 
@@ -154,6 +515,7 @@ class MtprotoService {
               this.authStep = 'connected';
               this.lastError = null;
               this.lastKeepaliveAt = Date.now();
+              this.triggerSyncAndPendingSweep();
               return true;
             }
           } catch (err) {
@@ -182,6 +544,7 @@ class MtprotoService {
         this.lastKeepaliveAt = Date.now();
         this.attachEventListener(client);
         this.startWatchdog();
+        this.triggerSyncAndPendingSweep();
         return true;
       } catch (err) {
         if (this.isSessionRevokedError(err)) {
@@ -206,7 +569,13 @@ class MtprotoService {
     const hasSession = Boolean(row?.session_string_enc && String(row.session_string_enc).length > 0);
     const liveConnected = Boolean(this.client?.connected && this.authStep === 'connected');
 
-    if (hasSession && !this.manualDisconnect && !liveConnected && this.authStep !== 'awaiting_code' && this.authStep !== 'awaiting_password') {
+    if (
+      hasSession &&
+      !this.manualDisconnect &&
+      !liveConnected &&
+      this.authStep !== 'awaiting_code' &&
+      this.authStep !== 'awaiting_password'
+    ) {
       this.startWatchdog();
       this.ensureConnected().catch(() => {});
     }
@@ -231,11 +600,20 @@ class MtprotoService {
         const sender = (await event.message.getSender()) as Api.User | undefined;
         if (!sender || sender.bot) return;
 
-        const text = event.message.message || '';
-        if (!text.trim()) return;
+        const msgType = detectTelegramMessageType(event.message);
+        const text =
+          (event.message.message || '').trim() ||
+          (msgType !== 'text' ? `[${msgType.toUpperCase()} attachment]` : '');
+        if (!text) return;
 
-        const senderName = [sender.firstName, sender.lastName].filter(Boolean).join(' ') || 'Telegram Contact';
+        const senderName =
+          [sender.firstName, sender.lastName].filter(Boolean).join(' ') || 'Telegram Contact';
         const senderUsername = sender.username ? `@${sender.username}` : '';
+        const { onlineStatus, lastSeenAt } = extractUserOnlineStatus(sender);
+        const avatarUrl = await this.maybeCacheAvatar(sender);
+        const createdAt = event.message.date
+          ? new Date(event.message.date * 1000).toISOString()
+          : new Date().toISOString();
 
         if (this.onIncomingHandler) {
           await this.onIncomingHandler({
@@ -244,6 +622,11 @@ class MtprotoService {
             senderUsername,
             text,
             telegramMessageId: event.message.id,
+            messageType: msgType,
+            avatarUrl,
+            onlineStatus,
+            lastSeenAt,
+            createdAt,
           });
         }
       } catch (err) {
@@ -401,6 +784,7 @@ class MtprotoService {
     this.lastKeepaliveAt = Date.now();
     this.attachEventListener(this.client);
     this.startWatchdog();
+    this.triggerSyncAndPendingSweep();
     logActivity('telegram', 'info', `Connected personal Telegram account (${displayName}) via MTProto.`);
     return this.getStatus();
   }
@@ -409,18 +793,34 @@ class MtprotoService {
     telegramUserId: string,
     text: string,
     replyToMessageId?: number
-  ): Promise<boolean> {
-    if (this.manualDisconnect) return false;
+  ): Promise<{ sent: boolean; telegramMessageId: number | null }> {
+    if (this.manualDisconnect) return { sent: false, telegramMessageId: null };
+    const remainingFlood = this.getFloodWaitRemainingSeconds();
+    if (remainingFlood) {
+      throw new Error(`FLOOD_WAIT_${remainingFlood}`);
+    }
     if (!this.client || !this.client.connected || this.authStep !== 'connected') {
       const reconnected = await this.ensureConnected();
-      if (!reconnected || !this.client) return false;
+      if (!reconnected || !this.client) return { sent: false, telegramMessageId: null };
     }
     const peer = telegramUserId.startsWith('tg_') ? telegramUserId.slice(3) : telegramUserId;
-    await this.client.sendMessage(peer, {
-      message: text,
-      replyTo: replyToMessageId,
-    });
-    return true;
+    try {
+      const sentMsg = await this.client.sendMessage(peer, {
+        message: text,
+        replyTo: replyToMessageId,
+      });
+      await this.client.markAsRead(peer).catch(() => {});
+      return {
+        sent: true,
+        telegramMessageId: typeof sentMsg?.id === 'number' ? sentMsg.id : null,
+      };
+    } catch (err) {
+      const fw = parseTelegramFloodWaitSeconds(String((err as Error)?.message || err || ''));
+      if (fw) {
+        this.floodWaitUntilMs = Date.now() + fw * 1000;
+      }
+      throw err;
+    }
   }
 
   public async disconnect(revokeSession = true): Promise<TelegramAccountStatus> {
@@ -442,10 +842,10 @@ class MtprotoService {
           phone_masked = NULL, account_display_name = NULL, account_username = NULL, last_connected_at = NULL, manual_disconnected = 1
         WHERE id = 1
       `).run();
-      logActivity('security', 'warning', 'Personal Telegram MTProto session revoked and wiped from encrypted storage.');
+      logActivity('security', 'warning', 'Personal Telegram MTProto session revoked and wiped from encrypted storage (chat history preserved).');
     } else {
       db.prepare('UPDATE telegram_session SET manual_disconnected = 1 WHERE id = 1').run();
-      logActivity('telegram', 'info', 'Disconnected Telegram MTProto client.');
+      logActivity('telegram', 'info', 'Disconnected Telegram MTProto client (session & chat history preserved).');
     }
 
     this.authStep = 'disconnected';

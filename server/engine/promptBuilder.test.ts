@@ -46,6 +46,16 @@ const baseContact: ContactRecord = {
   flirtIntensity: 30,
   flirtResponseDelaySeconds: 15,
   flirtUpdatedAt: null,
+  personalityMode: 'normal',
+  customPersonalityPrompt: '',
+  salesModeEnabled: false,
+  salesProductInstructions: '',
+  salesUpdatedAt: null,
+  avatarUrl: null,
+  onlineStatus: 'unknown',
+  lastSeenAt: null,
+  unreadCount: 0,
+  lastMessagePreview: '',
 };
 
 const basePlan: PreEvaluationPlan = {
@@ -219,4 +229,44 @@ test('buildAssistantSystemPrompt isolates Flirty Mode to enabled contacts and en
   assert.match(flirtyPrompt, /70%: ROMANTIC & BOLD/);
   assert.match(flirtyPrompt, /VOICE\/VIDEO\/PHOTO REQUEST DETECTED/);
   assert.match(flirtyPrompt, /NEVER fabricate personal photos/);
+  assert.match(flirtyPrompt, /NEVER pretend that real-world sexual services or physical encounters exist/);
+});
+
+test('buildAssistantSystemPrompt injects isolated per-contact AI Guide, Sales Mode, and Custom Personality', () => {
+  const sakshi = getDefaultSakshiPersonality('2026-12-13T00:00:00.000Z');
+  const prompt = buildAssistantSystemPrompt({
+    personality: sakshi,
+    automation: baseAutomation,
+    contact: {
+      ...baseContact,
+      personalityMode: 'custom',
+      customPersonalityPrompt: 'Speak like a warm supportive close friend',
+      salesModeEnabled: true,
+      salesProductInstructions: 'Introduce Aura Vitamin C Serum benefits naturally',
+      flirtyModeEnabled: true,
+      flirtIntensity: 55,
+    },
+    memories: [],
+    plan: { ...basePlan, flirtyModeActive: true, flirtIntensity: 55 },
+    customInstructions: [],
+    contactInstructions: [
+      {
+        id: 'ci-1',
+        contactId: 'c-1',
+        instruction: 'Never mention work shifts',
+        category: 'boundary',
+        active: true,
+        sourceMessageId: null,
+        createdAt: '',
+        updatedAt: '',
+      },
+    ],
+  });
+
+  assert.match(prompt, /PER-CONTACT CUSTOM PERSONALITY/);
+  assert.match(prompt, /PER-CONTACT AI GUIDE INSTRUCTIONS/);
+  assert.match(prompt, /Never mention work shifts/);
+  assert.match(prompt, /PER-CONTACT SALES MODE/);
+  assert.match(prompt, /Aura Vitamin C Serum/);
+  assert.match(prompt, /MULTI-MODE COORDINATION/);
 });

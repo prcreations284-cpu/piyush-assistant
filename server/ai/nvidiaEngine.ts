@@ -3,9 +3,12 @@ import {
   enforceStrictEmojiRule,
   parseTrainingChatFallback,
 } from '../engine/promptBuilder.ts';
+import { parseContactGuideChatFallback } from '../engine/contactGuide.ts';
 import type { PreEvaluationPlan } from '../engine/decisionEngine.ts';
 import type {
   AutomationConfig,
+  ContactAiGuideMessage,
+  ContactAiInstruction,
   ContactRecord,
   MemoryItem,
   MessageRecord,
@@ -246,6 +249,7 @@ export interface GenerateReplyContext {
   recentMessages: MessageRecord[];
   plan: PreEvaluationPlan;
   trainingInstructions?: TrainingInstruction[];
+  contactInstructions?: ContactAiInstruction[];
 }
 
 export async function generatePersonalAiReply(
@@ -268,6 +272,7 @@ export async function generatePersonalAiReply(
     memories,
     plan,
     customInstructions: ctx.trainingInstructions || [],
+    contactInstructions: ctx.contactInstructions || [],
   });
 
   const prompt = `
@@ -416,6 +421,123 @@ Return strict JSON only:
     }
   } catch {
     // Clean fallback to deterministic rule parser
+  }
+
+  return { ...fallback, engineUsed: 'local-parser' };
+}
+
+export async function runContactAiGuideTurn(params: {
+  userMessage: string;
+  contact: ContactRecord;
+  history: ContactAiGuideMessage[];
+  existingInstructions: ContactAiInstruction[];
+  personality: PersonalityConfig;
+  automation: AutomationConfig;
+}): Promise<{
+  assistantReply: string;
+  extractedInstructions: Array<{ instruction: string; category: ContactAiInstruction['category'] }>;
+  shouldEnableSalesMode: boolean;
+  shouldDisableSalesMode: boolean;
+  shouldEnableFlirtyMode: boolean;
+  shouldDisableFlirtyMode: boolean;
+  shouldClearInstructions: boolean;
+  engineUsed: 'nvidia' | 'local-parser';
+}> {
+  const apiKey = getNvidiaApiKey();
+  const fallback = parseContactGuideChatFallback(params.userMessage, params.contact.displayName);
+
+  if (!apiKey) {
+    return { ...fallback, engineUsed: 'local-parser' };
+  }
+
+  const existingList =
+    params.existingInstructions.length > 0
+      ? params.existingInstructions
+          .filter((i) => i.active)
+          .slice(0, 15)
+          .map((i, idx) => `${idx + 1}. [${i.category}] ${i.instruction}`)
+          .join('\n')
+      : 'None yet';
+
+  const recentChat = params.history
+    .slice(-8)
+    .map((m) => `${m.role === 'user' ? 'OWNER' : params.personality.personaName.toUpperCase()}: ${m.content}`)
+    .join('\n');
+
+  const prompt = `You are "${params.personality.personaName}", receiving individual ChatGPT-style instructions from your owner specifically and ONLY for Telegram user "${params.contact.displayName}" (${params.contact.relationshipCategory}).
+
+Current active modes for ${params.contact.displayName}:
+- Personality Mode: ${params.contact.personalityMode}
+- Sales Mode: ${params.contact.salesModeEnabled ? 'ON' : 'OFF'}
+- Flirty Mode: ${params.contact.flirtyModeEnabled ? `ON (${params.contact.flirtIntensity}%)` : 'OFF'}
+
+Existing instructions ONLY for ${params.contact.displayName}:
+${existingList}
+
+Recent AI Guide conversation for ${params.contact.displayName}:
+${recentChat || '(New guide session)'}
+
+Owner's new instruction for ${params.contact.displayName}:
+"${params.userMessage}"
+
+Your job:
+1. Extract 0 to 3 clear, concise permanent instructions that apply ONLY to ${params.contact.displayName}.
+2. Categorize each instruction as one of: "tone", "boundary", "sales", "topic", or "general".
+3. Reply naturally in warm Hinglish confirming what you will follow ONLY when chatting with ${params.contact.displayName}. Use ONLY allowed emojis (😂 ❤️ 😢 💔 👍) sparingly.
+
+Return strict JSON only:
+{
+  "assistantReply": "warm Hinglish confirmation mentioning ${params.contact.displayName} (1-2 short lines)",
+  "newInstructions": [
+    {
+      "instruction": "concise rule ONLY for ${params.contact.displayName}",
+      "category": "tone | boundary | sales | topic | general"
+    }
+  ]
+}`;
+
+  try {
+    const raw = await callNvidiaChat({
+      baseUrl: params.automation.aiBaseUrl,
+      model: params.automation.activeAiModel,
+      messages: [{ role: 'user', content: prompt }],
+      temperature: 0.35,
+      maxTokens: 900,
+      timeoutMs: 18_000,
+    });
+
+    const parsed = extractJsonObject(raw);
+    if (parsed && typeof parsed.assistantReply === 'string' && parsed.assistantReply.trim()) {
+      const allowedCats = new Set(['tone', 'boundary', 'sales', 'topic', 'general']);
+      const rawInstr = Array.isArray(parsed.newInstructions) ? parsed.newInstructions : [];
+      const extractedInstructions = rawInstr
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        .map((item) => ({
+          instruction: String(item.instruction || '').trim().slice(0, 400),
+          category: (allowedCats.has(String(item.category))
+            ? String(item.category)
+            : 'general') as ContactAiInstruction['category'],
+        }))
+        .filter((item) => item.instruction.length >= 4);
+
+      return {
+        assistantReply: enforceStrictEmojiRule(parsed.assistantReply.trim()),
+        extractedInstructions:
+          fallback.shouldClearInstructions
+            ? []
+            : extractedInstructions.length > 0
+              ? extractedInstructions
+              : fallback.extractedInstructions,
+        shouldEnableSalesMode: fallback.shouldEnableSalesMode,
+        shouldDisableSalesMode: fallback.shouldDisableSalesMode,
+        shouldEnableFlirtyMode: fallback.shouldEnableFlirtyMode,
+        shouldDisableFlirtyMode: fallback.shouldDisableFlirtyMode,
+        shouldClearInstructions: fallback.shouldClearInstructions,
+        engineUsed: 'nvidia',
+      };
+    }
+  } catch {
+    // Fallback to deterministic parser
   }
 
   return { ...fallback, engineUsed: 'local-parser' };

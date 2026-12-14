@@ -74,6 +74,16 @@ const baseContact: ContactRecord = {
   flirtIntensity: 30,
   flirtResponseDelaySeconds: 15,
   flirtUpdatedAt: null,
+  personalityMode: 'normal',
+  customPersonalityPrompt: '',
+  salesModeEnabled: false,
+  salesProductInstructions: '',
+  salesUpdatedAt: null,
+  avatarUrl: null,
+  onlineStatus: 'unknown',
+  lastSeenAt: null,
+  unreadCount: 0,
+  lastMessagePreview: '',
 };
 
 const basePromoSettings: WeeklyPromotionSettings = {

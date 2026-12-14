@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { clampFlirtDelay, clampFlirtIntensity } from './engine/flirtyMode.ts';
+import { computePendingQueueSummary } from './engine/pendingProcessor.ts';
 import {
   DEFAULT_ASSISTANT_NAME,
   getDefaultSakshiPersonality,
@@ -11,11 +12,15 @@ import {
 import type {
   ActivityLog,
   AutomationConfig,
+  ContactAiGuideMessage,
+  ContactAiInstruction,
   ContactRecord,
   LinkResource,
   MemoryItem,
   MessageRecord,
+  PendingQueueSummary,
   PersonalityConfig,
+  PortalAuthStatus,
   ProductItem,
   PromotionHistoryItem,
   TrainingChatMessage,
@@ -48,9 +53,11 @@ function resolveWritableDataDir(): string {
 
 const DATA_DIR = resolveWritableDataDir();
 const UPLOAD_DIR = path.resolve(DATA_DIR, 'uploads');
+const AVATAR_DIR = path.resolve(UPLOAD_DIR, 'avatars');
 const DB_PATH = path.resolve(DATA_DIR, 'personal_ai.db');
 
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+fs.mkdirSync(AVATAR_DIR, { recursive: true });
 
 export const db = new DatabaseSync(DB_PATH);
 
@@ -306,6 +313,43 @@ export function initDatabase(): void {
       extracted_instruction_ids TEXT NOT NULL DEFAULT '[]',
       created_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS contact_ai_instructions (
+      id TEXT PRIMARY KEY,
+      contact_id TEXT NOT NULL,
+      instruction TEXT NOT NULL,
+      category TEXT NOT NULL DEFAULT 'general',
+      active INTEGER NOT NULL DEFAULT 1,
+      source_message_id TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (contact_id) REFERENCES contacts(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS contact_ai_guide_messages (
+      id TEXT PRIMARY KEY,
+      contact_id TEXT NOT NULL,
+      role TEXT NOT NULL,
+      content TEXT NOT NULL,
+      extracted_instruction_ids TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (contact_id) REFERENCES contacts(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS portal_auth (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      username TEXT NOT NULL,
+      password_hash TEXT NOT NULL,
+      password_salt TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS portal_sessions (
+      token_hash TEXT PRIMARY KEY,
+      username TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL
+    );
   `);
 
   seedInitialData();
@@ -409,6 +453,53 @@ function seedInitialData(): void {
     db.exec("ALTER TABLE contacts ADD COLUMN flirt_updated_at TEXT");
   } catch {
     // Column already exists
+  }
+  const contactMigrations = [
+    "ALTER TABLE contacts ADD COLUMN personality_mode TEXT NOT NULL DEFAULT 'normal'",
+    "ALTER TABLE contacts ADD COLUMN custom_personality_prompt TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE contacts ADD COLUMN sales_mode_enabled INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE contacts ADD COLUMN sales_product_instructions TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE contacts ADD COLUMN sales_updated_at TEXT",
+    "ALTER TABLE contacts ADD COLUMN avatar_url TEXT",
+    "ALTER TABLE contacts ADD COLUMN online_status TEXT NOT NULL DEFAULT 'unknown'",
+    "ALTER TABLE contacts ADD COLUMN last_seen_at TEXT",
+    "ALTER TABLE contacts ADD COLUMN unread_count INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE contacts ADD COLUMN last_message_preview TEXT NOT NULL DEFAULT ''",
+  ];
+  for (const sql of contactMigrations) {
+    try {
+      db.exec(sql);
+    } catch {
+      // Column already exists
+    }
+  }
+  const messageMigrations = [
+    "ALTER TABLE messages ADD COLUMN telegram_message_id INTEGER",
+    "ALTER TABLE messages ADD COLUMN read_status TEXT NOT NULL DEFAULT 'read'",
+    "ALTER TABLE messages ADD COLUMN processing_status TEXT NOT NULL DEFAULT 'none'",
+    "ALTER TABLE messages ADD COLUMN processing_error TEXT",
+    "ALTER TABLE messages ADD COLUMN reply_attempts INTEGER NOT NULL DEFAULT 0",
+  ];
+  for (const sql of messageMigrations) {
+    try {
+      db.exec(sql);
+    } catch {
+      // Column already exists
+    }
+  }
+  try {
+    db.exec(
+      "CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_contact_tg_msg ON messages(contact_id, telegram_message_id) WHERE telegram_message_id IS NOT NULL"
+    );
+  } catch {
+    // Index already exists
+  }
+  const bootstrapPasscode = (process.env.ADMIN_BOOTSTRAP_PASSCODE || '').trim();
+  if (bootstrapPasscode) {
+    const authCount = db.prepare('SELECT COUNT(*) as count FROM portal_auth').get() as { count: number };
+    if (authCount.count === 0) {
+      setupOrUpdatePortalPassword('owner', bootstrapPasscode);
+    }
   }
   const envDefaultModel = (process.env.NVIDIA_MODEL || '').trim() || 'meta/llama-3.1-8b-instruct';
   const envDefaultBaseUrl = (process.env.NVIDIA_BASE_URL || '').trim() || 'https://integrate.api.nvidia.com/v1';
@@ -836,16 +927,67 @@ function mapContactRow(row: Record<string, unknown>): ContactRecord {
     flirtIntensity: clampFlirtIntensity(row.flirt_intensity),
     flirtResponseDelaySeconds: clampFlirtDelay(row.flirt_response_delay_seconds),
     flirtUpdatedAt: row.flirt_updated_at ? String(row.flirt_updated_at) : null,
+    personalityMode: row.personality_mode === 'custom' ? 'custom' : 'normal',
+    customPersonalityPrompt: String(row.custom_personality_prompt || ''),
+    salesModeEnabled: Boolean(row.sales_mode_enabled),
+    salesProductInstructions: String(row.sales_product_instructions || ''),
+    salesUpdatedAt: row.sales_updated_at ? String(row.sales_updated_at) : null,
+    avatarUrl: row.avatar_url ? String(row.avatar_url) : null,
+    onlineStatus: (['online', 'recently', 'offline', 'unknown'].includes(String(row.online_status))
+      ? String(row.online_status)
+      : 'unknown') as ContactRecord['onlineStatus'],
+    lastSeenAt: row.last_seen_at ? String(row.last_seen_at) : null,
+    unreadCount: Math.max(0, Number(row.unread_count || 0)),
+    lastMessagePreview: String(row.last_message_preview || row.latest_msg_content || ''),
+    aiGuideCount: Number(row.ai_guide_count || 0),
   };
 }
 
 export function listContacts(): ContactRecord[] {
-  const rows = db.prepare('SELECT * FROM contacts ORDER BY last_message_at DESC').all() as Array<Record<string, unknown>>;
+  const rows = db
+    .prepare(`
+      SELECT
+        c.*,
+        (
+          SELECT COUNT(*)
+          FROM contact_ai_instructions ci
+          WHERE ci.contact_id = c.id AND ci.active = 1
+        ) AS ai_guide_count,
+        (
+          SELECT m.content
+          FROM messages m
+          WHERE m.contact_id = c.id
+          ORDER BY m.created_at DESC
+          LIMIT 1
+        ) AS latest_msg_content
+      FROM contacts c
+      ORDER BY c.last_message_at DESC
+    `)
+    .all() as Array<Record<string, unknown>>;
   return rows.map(mapContactRow);
 }
 
 export function getContactById(id: string): ContactRecord | null {
-  const row = db.prepare('SELECT * FROM contacts WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+  const row = db
+    .prepare(`
+      SELECT
+        c.*,
+        (
+          SELECT COUNT(*)
+          FROM contact_ai_instructions ci
+          WHERE ci.contact_id = c.id AND ci.active = 1
+        ) AS ai_guide_count,
+        (
+          SELECT m.content
+          FROM messages m
+          WHERE m.contact_id = c.id
+          ORDER BY m.created_at DESC
+          LIMIT 1
+        ) AS latest_msg_content
+      FROM contacts c
+      WHERE c.id = ?
+    `)
+    .get(id) as Record<string, unknown> | undefined;
   if (!row) return null;
   return mapContactRow(row);
 }
@@ -982,12 +1124,8 @@ export function listPromotionHistory(): PromotionHistoryItem[] {
   }));
 }
 
-export function listMessages(contactId?: string): MessageRecord[] {
-  const rows = contactId
-    ? (db.prepare('SELECT * FROM messages WHERE contact_id = ? ORDER BY created_at ASC').all(contactId) as Array<Record<string, unknown>>)
-    : (db.prepare('SELECT * FROM messages ORDER BY created_at DESC LIMIT 100').all() as Array<Record<string, unknown>>);
-
-  return rows.map((row) => ({
+function mapMessageRow(row: Record<string, unknown>): MessageRecord {
+  return {
     id: String(row.id),
     contactId: String(row.contact_id),
     sender: row.sender as MessageRecord['sender'],
@@ -1002,8 +1140,42 @@ export function listMessages(contactId?: string): MessageRecord[] {
     matchedVoiceId: row.matched_voice_id ? String(row.matched_voice_id) : null,
     matchedLinkId: row.matched_link_id ? String(row.matched_link_id) : null,
     matchedProductId: row.matched_product_id ? String(row.matched_product_id) : null,
+    telegramMessageId:
+      typeof row.telegram_message_id === 'number' && Number.isFinite(row.telegram_message_id)
+        ? Number(row.telegram_message_id)
+        : row.telegram_message_id !== null && row.telegram_message_id !== undefined && String(row.telegram_message_id).trim() !== ''
+          ? Number(row.telegram_message_id)
+          : null,
+    readStatus: row.read_status === 'unread' ? 'unread' : 'read',
+    processingStatus: ([
+      'none',
+      'pending',
+      'processing',
+      'replied',
+      'failed',
+      'skipped',
+    ].includes(String(row.processing_status))
+      ? String(row.processing_status)
+      : 'none') as MessageRecord['processingStatus'],
+    processingError: row.processing_error ? String(row.processing_error) : null,
+    replyAttempts: Math.max(0, Number(row.reply_attempts || 0)),
     createdAt: String(row.created_at),
-  }));
+  };
+}
+
+export function listMessages(contactId?: string): MessageRecord[] {
+  const rows = contactId
+    ? (db.prepare('SELECT * FROM messages WHERE contact_id = ? ORDER BY created_at ASC, COALESCE(telegram_message_id, 0) ASC').all(contactId) as Array<Record<string, unknown>>)
+    : (db.prepare('SELECT * FROM messages ORDER BY created_at DESC LIMIT 100').all() as Array<Record<string, unknown>>);
+
+  return rows.map(mapMessageRow);
+}
+
+export function listAllMessages(): MessageRecord[] {
+  const rows = db
+    .prepare('SELECT * FROM messages ORDER BY created_at ASC, COALESCE(telegram_message_id, 0) ASC')
+    .all() as Array<Record<string, unknown>>;
+  return rows.map(mapMessageRow);
 }
 
 export function listActivityLogs(limit = 40): ActivityLog[] {
@@ -1020,6 +1192,10 @@ export function listActivityLogs(limit = 40): ActivityLog[] {
 
 export function getUploadDir(): string {
   return UPLOAD_DIR;
+}
+
+export function getAvatarDir(): string {
+  return AVATAR_DIR;
 }
 
 export function resetPersonalityToDefault(): PersonalityConfig {
@@ -1154,7 +1330,371 @@ export function clearTrainingChatMessages(welcomeName = DEFAULT_ASSISTANT_NAME):
   db.prepare('DELETE FROM training_chat_messages').run();
   addTrainingChatMessage(
     'assistant',
-    `Hi! Main ${welcomeName} hoon 😊 Mujhe batao mujhe kaise baat karni chahiye ya koi rule add karo — main sab permanently yaad rakhungi!`
+    `Hi! Main ${welcomeName} hoon 👍 Mujhe batao mujhe kaise baat karni chahiye ya koi rule add karo — main sab permanently yaad rakhungi!`
   );
 }
+
+// ---------- Per-Contact AI Guide Instructions & Chat ----------
+
+export function listContactAiInstructions(contactId: string): ContactAiInstruction[] {
+  const rows = db
+    .prepare('SELECT * FROM contact_ai_instructions WHERE contact_id = ? ORDER BY created_at DESC')
+    .all(contactId) as Array<Record<string, unknown>>;
+  return rows.map((row) => ({
+    id: String(row.id),
+    contactId: String(row.contact_id),
+    instruction: String(row.instruction),
+    category: (['tone', 'boundary', 'sales', 'topic', 'general'].includes(String(row.category))
+      ? String(row.category)
+      : 'general') as ContactAiInstruction['category'],
+    active: Boolean(row.active),
+    sourceMessageId: row.source_message_id ? String(row.source_message_id) : null,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  }));
+}
+
+export function addContactAiInstruction(
+  contactId: string,
+  instruction: string,
+  category: ContactAiInstruction['category'] = 'general',
+  sourceMessageId: string | null = null
+): ContactAiInstruction {
+  const now = new Date().toISOString();
+  const record: ContactAiInstruction = {
+    id: `ci-${crypto.randomUUID().slice(0, 8)}`,
+    contactId,
+    instruction: instruction.trim(),
+    category,
+    active: true,
+    sourceMessageId,
+    createdAt: now,
+    updatedAt: now,
+  };
+  db.prepare(`
+    INSERT INTO contact_ai_instructions (id, contact_id, instruction, category, active, source_message_id, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    record.id,
+    record.contactId,
+    record.instruction,
+    record.category,
+    1,
+    record.sourceMessageId,
+    record.createdAt,
+    record.updatedAt
+  );
+  return record;
+}
+
+export function updateContactAiInstruction(
+  contactId: string,
+  instructionId: string,
+  patch: Partial<Pick<ContactAiInstruction, 'instruction' | 'category' | 'active'>>
+): ContactAiInstruction | null {
+  const row = db
+    .prepare('SELECT * FROM contact_ai_instructions WHERE id = ? AND contact_id = ?')
+    .get(instructionId, contactId) as Record<string, unknown> | undefined;
+  if (!row) return null;
+
+  const now = new Date().toISOString();
+  const next: ContactAiInstruction = {
+    id: String(row.id),
+    contactId: String(row.contact_id),
+    instruction:
+      typeof patch.instruction === 'string' && patch.instruction.trim()
+        ? patch.instruction.trim()
+        : String(row.instruction),
+    category: (patch.category || row.category || 'general') as ContactAiInstruction['category'],
+    active: typeof patch.active === 'boolean' ? patch.active : Boolean(row.active),
+    sourceMessageId: row.source_message_id ? String(row.source_message_id) : null,
+    createdAt: String(row.created_at),
+    updatedAt: now,
+  };
+
+  db.prepare(`
+    UPDATE contact_ai_instructions
+    SET instruction = ?, category = ?, active = ?, updated_at = ?
+    WHERE id = ? AND contact_id = ?
+  `).run(next.instruction, next.category, next.active ? 1 : 0, next.updatedAt, instructionId, contactId);
+
+  return next;
+}
+
+export function deleteContactAiInstruction(contactId: string, instructionId: string): void {
+  db.prepare('DELETE FROM contact_ai_instructions WHERE id = ? AND contact_id = ?').run(
+    instructionId,
+    contactId
+  );
+}
+
+export function clearContactAiInstructions(contactId: string): void {
+  db.prepare('DELETE FROM contact_ai_instructions WHERE contact_id = ?').run(contactId);
+}
+
+export function listContactAiGuideMessages(
+  contactId: string,
+  contactName = 'this user'
+): ContactAiGuideMessage[] {
+  let rows = db
+    .prepare('SELECT * FROM contact_ai_guide_messages WHERE contact_id = ? ORDER BY created_at ASC')
+    .all(contactId) as Array<Record<string, unknown>>;
+
+  if (rows.length === 0) {
+    addContactAiGuideMessage(
+      contactId,
+      'assistant',
+      `Main sirf ${contactName} ke liye AI Guide hoon 👍 Mujhe batao ${contactName} se kaise baat karni chahiye — jaise "Talk like a close friend", "Use fewer emojis", ya "Try to sell my product naturally".`
+    );
+    rows = db
+      .prepare('SELECT * FROM contact_ai_guide_messages WHERE contact_id = ? ORDER BY created_at ASC')
+      .all(contactId) as Array<Record<string, unknown>>;
+  }
+
+  return rows.map((row) => ({
+    id: String(row.id),
+    contactId: String(row.contact_id),
+    role: row.role as ContactAiGuideMessage['role'],
+    content: String(row.content),
+    extractedInstructionIds: safeJsonArray<string>(row.extracted_instruction_ids, []),
+    createdAt: String(row.created_at),
+  }));
+}
+
+export function addContactAiGuideMessage(
+  contactId: string,
+  role: ContactAiGuideMessage['role'],
+  content: string,
+  extractedInstructionIds: string[] = []
+): ContactAiGuideMessage {
+  const record: ContactAiGuideMessage = {
+    id: `cg-${crypto.randomUUID().slice(0, 8)}`,
+    contactId,
+    role,
+    content: content.trim(),
+    extractedInstructionIds,
+    createdAt: new Date().toISOString(),
+  };
+  db.prepare(`
+    INSERT INTO contact_ai_guide_messages (id, contact_id, role, content, extracted_instruction_ids, created_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `).run(
+    record.id,
+    record.contactId,
+    record.role,
+    record.content,
+    JSON.stringify(record.extractedInstructionIds),
+    record.createdAt
+  );
+  return record;
+}
+
+export function clearContactAiGuideMessages(contactId: string, contactName = 'this user'): void {
+  db.prepare('DELETE FROM contact_ai_guide_messages WHERE contact_id = ?').run(contactId);
+  addContactAiGuideMessage(
+    contactId,
+    'assistant',
+    `${contactName} ka AI Guide chat reset ho gaya hai. Naye instructions de sakte ho 👍`
+  );
+}
+
+// ---------- Telegram Sync & Pending Queue Persistence ----------
+
+export function upsertTelegramSyncedMessage(params: {
+  contactId: string;
+  telegramMessageId: number;
+  sender: 'contact' | 'owner' | 'ai';
+  content: string;
+  messageType: MessageRecord['messageType'];
+  mediaUrl: string | null;
+  status: MessageRecord['status'];
+  readStatus: 'read' | 'unread';
+  processingStatus: MessageRecord['processingStatus'];
+  createdAt: string;
+}): { inserted: boolean; message: MessageRecord } {
+  const existing = db
+    .prepare('SELECT * FROM messages WHERE contact_id = ? AND telegram_message_id = ?')
+    .get(params.contactId, params.telegramMessageId) as Record<string, unknown> | undefined;
+
+  if (existing) {
+    // Only update readStatus if Telegram says it's read now; never reset replied status
+    if (params.readStatus === 'read' && existing.read_status === 'unread') {
+      db.prepare('UPDATE messages SET read_status = ? WHERE id = ?').run('read', String(existing.id));
+    }
+    const refreshed = db
+      .prepare('SELECT * FROM messages WHERE id = ?')
+      .get(String(existing.id)) as Record<string, unknown>;
+    return { inserted: false, message: mapMessageRow(refreshed) };
+  }
+
+  const msgId = `msg-${crypto.randomUUID().slice(0, 10)}`;
+  db.prepare(`
+    INSERT INTO messages (
+      id, contact_id, sender, content, message_type, media_url, reply_to_message_id,
+      status, decision_action, decision_reason, detected_language, matched_voice_id,
+      matched_link_id, matched_product_id, telegram_message_id, read_status,
+      processing_status, processing_error, reply_attempts, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    msgId,
+    params.contactId,
+    params.sender,
+    params.content,
+    params.messageType,
+    params.mediaUrl,
+    null,
+    params.status,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    params.telegramMessageId,
+    params.readStatus,
+    params.processingStatus,
+    null,
+    0,
+    params.createdAt
+  );
+
+  const insertedRow = db
+    .prepare('SELECT * FROM messages WHERE id = ?')
+    .get(msgId) as Record<string, unknown>;
+  return { inserted: true, message: mapMessageRow(insertedRow) };
+}
+
+export function markMessagesProcessingStatus(
+  messageIds: string[],
+  status: MessageRecord['processingStatus'],
+  processingError: string | null = null,
+  incrementAttempts = false
+): void {
+  if (messageIds.length === 0) return;
+  for (const id of messageIds) {
+    if (incrementAttempts) {
+      db.prepare(`
+        UPDATE messages
+        SET processing_status = ?, processing_error = ?, reply_attempts = COALESCE(reply_attempts, 0) + 1
+        WHERE id = ?
+      `).run(status, processingError, id);
+    } else {
+      db.prepare(`
+        UPDATE messages
+        SET processing_status = ?, processing_error = ?
+        WHERE id = ?
+      `).run(status, processingError, id);
+    }
+  }
+}
+
+export function markContactMessagesRead(contactId: string): void {
+  db.prepare("UPDATE messages SET read_status = 'read' WHERE contact_id = ? AND read_status = 'unread'").run(
+    contactId
+  );
+  db.prepare('UPDATE contacts SET unread_count = 0 WHERE id = ?').run(contactId);
+}
+
+export function getPendingQueueSummaryFromDb(): PendingQueueSummary {
+  return computePendingQueueSummary(listContacts(), listAllMessages());
+}
+
+// ---------- Portal Authentication & Session Storage ----------
+
+function hashPasswordScrypt(password: string, saltHex: string): string {
+  return crypto.scryptSync(password, Buffer.from(saltHex, 'hex'), 64).toString('hex');
+}
+
+function hashSessionToken(rawToken: string): string {
+  return crypto.createHash('sha256').update(rawToken).digest('hex');
+}
+
+export function setupOrUpdatePortalPassword(username: string, password: string): void {
+  const cleanUser = username.trim() || 'owner';
+  const saltHex = crypto.randomBytes(16).toString('hex');
+  const hashHex = hashPasswordScrypt(password, saltHex);
+  const now = new Date().toISOString();
+  db.prepare(`
+    INSERT INTO portal_auth (id, username, password_hash, password_salt, updated_at)
+    VALUES (1, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      username = excluded.username,
+      password_hash = excluded.password_hash,
+      password_salt = excluded.password_salt,
+      updated_at = excluded.updated_at
+  `).run(cleanUser, hashHex, saltHex, now);
+}
+
+export function verifyPortalLogin(
+  username: string,
+  password: string
+): { ok: true; token: string; username: string } | { ok: false } {
+  const row = db.prepare('SELECT * FROM portal_auth WHERE id = 1').get() as
+    | { username: string; password_hash: string; password_salt: string }
+    | undefined;
+  if (!row) return { ok: false };
+
+  const expectedUser = row.username.trim().toLowerCase();
+  const providedUser = (username.trim() || expectedUser).toLowerCase();
+  if (providedUser !== expectedUser) {
+    return { ok: false };
+  }
+
+  const candidateHash = Buffer.from(hashPasswordScrypt(password, row.password_salt), 'hex');
+  const storedHash = Buffer.from(row.password_hash, 'hex');
+  if (candidateHash.length !== storedHash.length || !crypto.timingSafeEqual(candidateHash, storedHash)) {
+    return { ok: false };
+  }
+
+  const rawToken = crypto.randomBytes(32).toString('hex');
+  const tokenHash = hashSessionToken(rawToken);
+  const now = new Date();
+  const expires = new Date(now.getTime() + 1000 * 60 * 60 * 24 * 14);
+  db.prepare(`
+    INSERT INTO portal_sessions (token_hash, username, created_at, expires_at)
+    VALUES (?, ?, ?, ?)
+  `).run(tokenHash, row.username, now.toISOString(), expires.toISOString());
+
+  return { ok: true, token: rawToken, username: row.username };
+}
+
+export function verifyPortalSessionToken(rawToken: string | null | undefined): { valid: boolean; username: string | null } {
+  if (!rawToken) return { valid: false, username: null };
+  const tokenHash = hashSessionToken(rawToken);
+  const row = db
+    .prepare('SELECT username, expires_at FROM portal_sessions WHERE token_hash = ?')
+    .get(tokenHash) as { username: string; expires_at: string } | undefined;
+  if (!row) return { valid: false, username: null };
+  if (new Date(row.expires_at).getTime() <= Date.now()) {
+    db.prepare('DELETE FROM portal_sessions WHERE token_hash = ?').run(tokenHash);
+    return { valid: false, username: null };
+  }
+  return { valid: true, username: row.username };
+}
+
+export function revokePortalSession(rawToken: string | null | undefined): void {
+  if (!rawToken) return;
+  const tokenHash = hashSessionToken(rawToken);
+  db.prepare('DELETE FROM portal_sessions WHERE token_hash = ?').run(tokenHash);
+}
+
+export function getPortalAuthStatus(rawToken?: string | null): PortalAuthStatus {
+  const row = db.prepare('SELECT username FROM portal_auth WHERE id = 1').get() as
+    | { username: string }
+    | undefined;
+  if (!row) {
+    return {
+      authEnabled: false,
+      authenticated: true,
+      username: null,
+    };
+  }
+  const session = verifyPortalSessionToken(rawToken);
+  return {
+    authEnabled: true,
+    authenticated: session.valid,
+    username: session.valid ? session.username : row.username,
+  };
+}
+
 

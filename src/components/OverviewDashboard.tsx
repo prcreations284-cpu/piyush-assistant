@@ -4,6 +4,7 @@ import {
   Check,
   Clock,
   MessageCircle,
+  RefreshCw,
   ShieldAlert,
   UserCheck,
   Wifi,
@@ -18,6 +19,7 @@ interface OverviewDashboardProps {
   onSelectConversation: (contactId: string) => void;
   onApprovePending: (messageId: string, content: string) => Promise<void>;
   onRejectPending: (messageId: string) => Promise<void>;
+  onSyncAndProcess: (retryFailed?: boolean) => Promise<string | null>;
 }
 
 export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
@@ -26,6 +28,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
   onSelectConversation,
   onApprovePending,
   onRejectPending,
+  onSyncAndProcess,
 }) => {
   const {
     telegram,
@@ -33,11 +36,21 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
     personality,
     metrics,
     pendingQueue,
+    pendingSummary,
     activityLogs,
     contacts,
     trainingInstructionsCount = 0,
   } = data;
   const [busyId, setBusyId] = React.useState<string | null>(null);
+  const [syncing, setSyncing] = React.useState(false);
+  const [syncNotice, setSyncNotice] = React.useState<string | null>(null);
+
+  const summary = pendingSummary || {
+    pendingMessages: metrics.pendingApprovals,
+    conversationsNeedingReplies: new Set(pendingQueue.map((p) => p.contact_id)).size,
+    successfullyReplied: metrics.messagesSent,
+    failedMessages: 0,
+  };
 
   const handleApprove = async (id: string, content: string) => {
     setBusyId(id);
@@ -54,6 +67,17 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
       await onRejectPending(id);
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const handleSyncClick = async (retryFailed = false) => {
+    setSyncing(true);
+    setSyncNotice(null);
+    try {
+      const msg = await onSyncAndProcess(retryFailed);
+      setSyncNotice(msg);
+    } finally {
+      setSyncing(false);
     }
   };
 
@@ -187,6 +211,74 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
         </div>
       </section>
 
+      {/* Pending Message Processing & Sync Counter */}
+      <section aria-label="Pending message processing queue" className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900">
+              Pending Message Queue &amp; Telegram Sync
+            </h2>
+            <p className="text-xs text-slate-500">
+              Automatically fetches unanswered Telegram messages and processes replies sequentially without duplicates.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={syncing}
+              onClick={() => handleSyncClick(false)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
+              <span>{syncing ? 'Syncing & Processing...' : 'Sync & Process Pending'}</span>
+            </button>
+            {summary.failedMessages > 0 && (
+              <button
+                type="button"
+                disabled={syncing}
+                onClick={() => handleSyncClick(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-800 hover:bg-red-100 disabled:opacity-50 whitespace-nowrap"
+              >
+                <span>Retry Failed ({summary.failedMessages})</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 gap-4 sm:grid-cols-4 border-t border-slate-100 pt-4">
+          <div>
+            <div className="text-xs text-slate-500">Pending Messages</div>
+            <div className="mt-1 font-mono text-xl font-semibold text-slate-900 tabular-nums">
+              {summary.pendingMessages}
+            </div>
+          </div>
+          <div>
+            <div className="text-xs text-slate-500">Conversations Needing Replies</div>
+            <div className="mt-1 font-mono text-xl font-semibold text-slate-900 tabular-nums">
+              {summary.conversationsNeedingReplies}
+            </div>
+          </div>
+          <div>
+            <div className="text-xs text-slate-500">Successfully Replied</div>
+            <div className="mt-1 font-mono text-xl font-semibold text-emerald-700 tabular-nums">
+              {summary.successfullyReplied}
+            </div>
+          </div>
+          <div>
+            <div className="text-xs text-slate-500">Failed Messages</div>
+            <div className={`mt-1 font-mono text-xl font-semibold tabular-nums ${summary.failedMessages > 0 ? 'text-red-700' : 'text-slate-900'}`}>
+              {summary.failedMessages}
+            </div>
+          </div>
+        </div>
+
+        {syncNotice && (
+          <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs text-slate-700">
+            {syncNotice}
+          </div>
+        )}
+      </section>
+
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         {/* Pending Approvals & Recent Conversations */}
         <div className="space-y-6 lg:col-span-7">
@@ -297,16 +389,34 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                       <span className="text-sm font-medium text-slate-900 truncate">
                         {contact.displayName}
                       </span>
-                      <span className="text-xs text-slate-400 font-mono">{contact.username}</span>
+                      <span className="text-xs text-slate-400 font-mono truncate">{contact.username}</span>
                     </div>
-                    <div className="mt-0.5 flex items-center gap-2 text-xs text-slate-500">
+                    <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-slate-500">
                       <span>{contact.relationshipCategory}</span>
                       <span aria-hidden="true">·</span>
-                      <span className="capitalize">
-                        {contact.languageOverride === 'inherit' ? personality.language : contact.languageOverride}
-                      </span>
-                      <span aria-hidden="true">·</span>
-                      <span>{contact.manualTakeover ? 'Manual Takeover' : 'AI Authorised'}</span>
+                      <span>{contact.manualTakeover || !contact.automationAllowed ? 'AI Paused' : 'AI Active'}</span>
+                      {contact.salesModeEnabled && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="text-emerald-700 font-medium">Sales ON</span>
+                        </>
+                      )}
+                      {contact.flirtyModeEnabled && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="text-rose-700 font-medium tabular-nums">
+                            Flirty {contact.flirtIntensity}%
+                          </span>
+                        </>
+                      )}
+                      {contact.unreadCount > 0 && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-semibold text-blue-700 tabular-nums">
+                            Unread: {contact.unreadCount}
+                          </span>
+                        </>
+                      )}
                     </div>
                   </div>
                   <div className="flex items-center gap-2 shrink-0 text-xs text-slate-400 font-mono tabular-nums">

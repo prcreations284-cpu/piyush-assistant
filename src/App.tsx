@@ -1,9 +1,10 @@
 import React from 'react';
-import { api, isStaticPreviewMode } from './api/client';
+import { api, isStaticPreviewMode, setUnauthorizedHandler } from './api/client';
 import { ContactsMemoryView } from './components/ContactsMemoryView';
 import { ConversationMonitorView } from './components/ConversationMonitorView';
 import { OverviewDashboard } from './components/OverviewDashboard';
 import { PersonalityStudio } from './components/PersonalityStudio';
+import { PortalLockModal, PortalSignInGate } from './components/PortalAuthModal';
 import { ProductsPromotionsView } from './components/ProductsPromotionsView';
 import { Sidebar } from './components/Sidebar';
 import { TelegramConnectionView } from './components/TelegramConnectionView';
@@ -11,7 +12,13 @@ import { TopBar } from './components/TopBar';
 import { TrainingCentre } from './components/TrainingCentre';
 import { TrainYourAssistantView } from './components/TrainYourAssistantView';
 import { VoiceAndLinksView } from './components/VoiceAndLinksView';
-import type { DashboardPayload, NavSection, OperatingMode, PersonalityConfig } from './types';
+import type {
+  DashboardPayload,
+  NavSection,
+  OperatingMode,
+  PersonalityConfig,
+  PortalAuthStatus,
+} from './types';
 
 export default function App() {
   const [section, setSection] = React.useState<NavSection>('overview');
@@ -19,6 +26,8 @@ export default function App() {
   const [selectedContactId, setSelectedContactId] = React.useState<string>('');
   const [mobileOpen, setMobileOpen] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
+  const [authStatus, setAuthStatus] = React.useState<PortalAuthStatus | null>(null);
+  const [showPortalLockModal, setShowPortalLockModal] = React.useState(false);
 
   const loadDashboard = React.useCallback(async () => {
     try {
@@ -35,14 +44,46 @@ export default function App() {
   }, []);
 
   React.useEffect(() => {
-    loadDashboard();
+    setUnauthorizedHandler(() => {
+      setAuthStatus((prev) => ({
+        authEnabled: true,
+        authenticated: false,
+        username: prev?.username || 'owner',
+      }));
+    });
+    return () => setUnauthorizedHandler(null);
+  }, []);
+
+  React.useEffect(() => {
+    let cancelled = false;
+    api
+      .getAuthStatus()
+      .then((status) => {
+        if (cancelled) return;
+        setAuthStatus(status);
+        if (!status.authEnabled || status.authenticated) {
+          loadDashboard();
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setAuthStatus({ authEnabled: false, authenticated: true, username: null });
+        loadDashboard();
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [loadDashboard]);
+
+  React.useEffect(() => {
+    if (!authStatus || (authStatus.authEnabled && !authStatus.authenticated)) return;
     const timer = window.setInterval(() => {
       if (!isStaticPreviewMode()) {
         loadDashboard();
       }
     }, 15_000);
     return () => window.clearInterval(timer);
-  }, [loadDashboard]);
+  }, [authStatus, loadDashboard]);
 
   const handlePersonalitySync = React.useCallback((next: PersonalityConfig) => {
     setDashboard((prev) => (prev ? { ...prev, personality: next } : prev));
@@ -82,7 +123,50 @@ export default function App() {
     await loadDashboard();
   };
 
-  if (!dashboard || !dashboard.personality || !dashboard.automation || !dashboard.telegram || !dashboard.metrics) {
+  const handleSyncAndProcess = async (retryFailed = false): Promise<string | null> => {
+    try {
+      const res = dashboard?.telegram.connected
+        ? await api.syncTelegram(retryFailed)
+        : { syncedDialogs: 0, syncedMessages: 0, ...(await api.processPending(retryFailed)) };
+      await loadDashboard();
+      const parts = [
+        res.syncedDialogs > 0 ? `Synced ${res.syncedDialogs} Telegram chats (${res.syncedMessages} messages)` : null,
+        `Sent ${res.processedReplies} replies`,
+        res.queuedPendingApproval > 0 ? `Queued ${res.queuedPendingApproval} for approval` : null,
+        res.failedReplies > 0 ? `${res.failedReplies} failed` : null,
+        res.floodWaitSeconds ? `Telegram FloodWait active (${res.floodWaitSeconds}s remaining)` : null,
+      ].filter(Boolean);
+      return parts.join(' · ') || 'Queue checked — no unanswered messages pending.';
+    } catch (err) {
+      return `Sync note: ${(err as Error).message}`;
+    }
+  };
+
+  const handleLogoutPortal = async () => {
+    const next = await api.logoutPortal();
+    setAuthStatus(next);
+  };
+
+  if (authStatus && authStatus.authEnabled && !authStatus.authenticated) {
+    return (
+      <PortalSignInGate
+        assistantName={dashboard?.personality.personaName || 'Sakshi'}
+        onSignedIn={(next) => {
+          setAuthStatus(next);
+          loadDashboard();
+        }}
+      />
+    );
+  }
+
+  if (
+    !authStatus ||
+    !dashboard ||
+    !dashboard.personality ||
+    !dashboard.automation ||
+    !dashboard.telegram ||
+    !dashboard.metrics
+  ) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-slate-50 p-6">
         <div className="rounded-xl border border-slate-200 bg-white px-6 py-5 text-sm text-slate-600 space-y-3">
@@ -129,9 +213,12 @@ export default function App() {
           assistantName={assistantName}
           telegram={dashboard.telegram}
           automation={dashboard.automation}
+          authStatus={authStatus}
           onOpenMobileNav={() => setMobileOpen(true)}
           onResumeAutomation={handleResumeAutomation}
           onNavigateTelegram={() => setSection('telegram')}
+          onOpenPortalLock={() => setShowPortalLockModal(true)}
+          onLogoutPortal={handleLogoutPortal}
         />
 
         <main className="flex-1 overflow-y-auto p-4 sm:p-6">
@@ -148,6 +235,7 @@ export default function App() {
                 onSelectConversation={handleSelectConversation}
                 onApprovePending={handleApprovePending}
                 onRejectPending={handleRejectPending}
+                onSyncAndProcess={handleSyncAndProcess}
               />
             )}
 
@@ -198,13 +286,28 @@ export default function App() {
                 onSelectContact={setSelectedContactId}
                 assistantName={assistantName}
                 automation={dashboard.automation}
+                pendingSummary={dashboard.pendingSummary}
                 onAutomationChange={() => loadDashboard()}
                 onRefreshAll={loadDashboard}
+                onSyncAndProcess={handleSyncAndProcess}
               />
             )}
           </div>
         </main>
       </div>
+
+      {showPortalLockModal && (
+        <PortalLockModal
+          authStatus={authStatus}
+          onClose={() => setShowPortalLockModal(false)}
+          onAuthChanged={(next) => {
+            setAuthStatus(next);
+            if (!next.authEnabled || next.authenticated) {
+              loadDashboard();
+            }
+          }}
+        />
+      )}
     </div>
   );
 }

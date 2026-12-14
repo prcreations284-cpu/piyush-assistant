@@ -1,10 +1,13 @@
 import type {
   AutomationConfig,
+  ContactAiGuideMessage,
+  ContactAiInstruction,
   ContactRecord,
   DashboardPayload,
   LinkResource,
   MemoryItem,
   MessageRecord,
+  PendingQueueSummary,
   PersonalityConfig,
   ProductItem,
   PromotionHistoryItem,
@@ -15,9 +18,9 @@ import type {
   WeeklyPromotionSettings,
 } from '../types';
 
-const STORAGE_KEY = 'personal_ai_static_preview_v2';
+const STORAGE_KEY = 'personal_ai_static_preview_v3';
 
-interface StaticStore {
+export interface StaticStore {
   personality: PersonalityConfig;
   automation: AutomationConfig;
   contacts: ContactRecord[];
@@ -25,6 +28,8 @@ interface StaticStore {
   training: TrainingExample[];
   trainingInstructions: TrainingInstruction[];
   trainingChatMessages: TrainingChatMessage[];
+  contactAiInstructions: ContactAiInstruction[];
+  contactAiGuideMessages: ContactAiGuideMessage[];
   voices: VoiceClip[];
   links: LinkResource[];
   products: ProductItem[];
@@ -101,6 +106,17 @@ function createInitialStore(): StaticStore {
         flirtIntensity: 30,
         flirtResponseDelaySeconds: 15,
         flirtUpdatedAt: null,
+        personalityMode: 'normal',
+        customPersonalityPrompt: '',
+        salesModeEnabled: false,
+        salesProductInstructions: '',
+        salesUpdatedAt: null,
+        avatarUrl: null,
+        onlineStatus: 'online',
+        lastSeenAt: t1,
+        unreadCount: 1,
+        lastMessagePreview: 'Bhai Sunday morning run ke baad protein shake ya coffee pe milte hain?',
+        aiGuideCount: 0,
       },
       {
         id: 'c-ananya',
@@ -122,6 +138,18 @@ function createInitialStore(): StaticStore {
         flirtIntensity: 30,
         flirtResponseDelaySeconds: 15,
         flirtUpdatedAt: null,
+        personalityMode: 'normal',
+        customPersonalityPrompt: '',
+        salesModeEnabled: false,
+        salesProductInstructions: '',
+        salesUpdatedAt: null,
+        avatarUrl: null,
+        onlineStatus: 'recently',
+        lastSeenAt: t2,
+        unreadCount: 0,
+        lastMessagePreview:
+          'Hi Ananya! Yes, the Aura Vitamin C Radiance Serum (INR 1,499) is completely fragrance-free...',
+        aiGuideCount: 0,
       },
       {
         id: 'c-vikram',
@@ -143,6 +171,17 @@ function createInitialStore(): StaticStore {
         flirtIntensity: 30,
         flirtResponseDelaySeconds: 15,
         flirtUpdatedAt: null,
+        personalityMode: 'normal',
+        customPersonalityPrompt: '',
+        salesModeEnabled: false,
+        salesProductInstructions: '',
+        salesUpdatedAt: null,
+        avatarUrl: null,
+        onlineStatus: 'offline',
+        lastSeenAt: t3,
+        unreadCount: 0,
+        lastMessagePreview: 'Asked for available slots next Tuesday.',
+        aiGuideCount: 0,
       },
       {
         id: 'c-meera',
@@ -164,6 +203,17 @@ function createInitialStore(): StaticStore {
         flirtIntensity: 30,
         flirtResponseDelaySeconds: 15,
         flirtUpdatedAt: null,
+        personalityMode: 'normal',
+        customPersonalityPrompt: '',
+        salesModeEnabled: false,
+        salesProductInstructions: '',
+        salesUpdatedAt: null,
+        avatarUrl: null,
+        onlineStatus: 'recently',
+        lastSeenAt: t4,
+        unreadCount: 0,
+        lastMessagePreview: 'Purchased hydration kit last month; prefers polite Hindi.',
+        aiGuideCount: 0,
       },
       {
         id: 'c-kabir',
@@ -185,6 +235,17 @@ function createInitialStore(): StaticStore {
         flirtIntensity: 30,
         flirtResponseDelaySeconds: 15,
         flirtUpdatedAt: null,
+        personalityMode: 'normal',
+        customPersonalityPrompt: '',
+        salesModeEnabled: false,
+        salesProductInstructions: '',
+        salesUpdatedAt: null,
+        avatarUrl: null,
+        onlineStatus: 'offline',
+        lastSeenAt: t5,
+        unreadCount: 0,
+        lastMessagePreview: 'Paused for manual handling during sensitive family update.',
+        aiGuideCount: 0,
       },
     ],
     memories: [
@@ -231,6 +292,8 @@ function createInitialStore(): StaticStore {
         createdAt: now,
       },
     ],
+    contactAiInstructions: [],
+    contactAiGuideMessages: [],
     voices: [
       {
         id: 'v-1',
@@ -357,6 +420,11 @@ function createInitialStore(): StaticStore {
         matchedVoiceId: null,
         matchedLinkId: null,
         matchedProductId: null,
+        telegramMessageId: null,
+        readStatus: 'unread',
+        processingStatus: 'pending',
+        processingError: null,
+        replyAttempts: 0,
         createdAt: t1,
       },
       {
@@ -375,6 +443,11 @@ function createInitialStore(): StaticStore {
         matchedVoiceId: null,
         matchedLinkId: 'l-2',
         matchedProductId: 'p-1',
+        telegramMessageId: null,
+        readStatus: 'read',
+        processingStatus: 'pending',
+        processingError: null,
+        replyAttempts: 0,
         createdAt: t2,
       },
     ],
@@ -398,6 +471,48 @@ export function loadStaticStore(): StaticStore {
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<StaticStore> | null;
       if (parsed && typeof parsed === 'object') {
+        const contactAiInstructions = Array.isArray(parsed.contactAiInstructions)
+          ? parsed.contactAiInstructions
+          : initial.contactAiInstructions;
+
+        const contacts = Array.isArray(parsed.contacts)
+          ? parsed.contacts.map((c) => ({
+              ...c,
+              flirtyModeEnabled: Boolean(c.flirtyModeEnabled),
+              flirtIntensity:
+                typeof c.flirtIntensity === 'number'
+                  ? Math.min(100, Math.max(30, Math.round(c.flirtIntensity)))
+                  : 30,
+              flirtResponseDelaySeconds:
+                typeof c.flirtResponseDelaySeconds === 'number'
+                  ? Math.max(15, Math.round(c.flirtResponseDelaySeconds))
+                  : 15,
+              flirtUpdatedAt: c.flirtUpdatedAt || null,
+              personalityMode: (c.personalityMode === 'custom' ? 'custom' : 'normal') as 'normal' | 'custom',
+              customPersonalityPrompt: c.customPersonalityPrompt || '',
+              salesModeEnabled: Boolean(c.salesModeEnabled),
+              salesProductInstructions: c.salesProductInstructions || '',
+              salesUpdatedAt: c.salesUpdatedAt || null,
+              avatarUrl: c.avatarUrl ?? null,
+              onlineStatus: c.onlineStatus || 'unknown',
+              lastSeenAt: c.lastSeenAt ?? null,
+              unreadCount: typeof c.unreadCount === 'number' ? c.unreadCount : 0,
+              lastMessagePreview: c.lastMessagePreview || '',
+              aiGuideCount: contactAiInstructions.filter((i) => i.contactId === c.id && i.active).length,
+            }))
+          : initial.contacts;
+
+        const messages = Array.isArray(parsed.messages)
+          ? parsed.messages.map((m) => ({
+              ...m,
+              telegramMessageId: m.telegramMessageId ?? null,
+              readStatus: (m.readStatus === 'unread' ? 'unread' : 'read') as 'read' | 'unread',
+              processingStatus: m.processingStatus || 'none',
+              processingError: m.processingError ?? null,
+              replyAttempts: typeof m.replyAttempts === 'number' ? m.replyAttempts : 0,
+            }))
+          : initial.messages;
+
         return {
           ...initial,
           ...parsed,
@@ -414,21 +529,7 @@ export function loadStaticStore(): StaticStore {
             ...initial.promotionSettings,
             ...(parsed.promotionSettings || {}),
           },
-          contacts: Array.isArray(parsed.contacts)
-            ? parsed.contacts.map((c) => ({
-                ...c,
-                flirtyModeEnabled: Boolean(c.flirtyModeEnabled),
-                flirtIntensity:
-                  typeof c.flirtIntensity === 'number'
-                    ? Math.min(100, Math.max(30, Math.round(c.flirtIntensity)))
-                    : 30,
-                flirtResponseDelaySeconds:
-                  typeof c.flirtResponseDelaySeconds === 'number'
-                    ? Math.max(15, Math.round(c.flirtResponseDelaySeconds))
-                    : 15,
-                flirtUpdatedAt: c.flirtUpdatedAt || null,
-              }))
-            : initial.contacts,
+          contacts,
           memories: Array.isArray(parsed.memories) ? parsed.memories : initial.memories,
           training: Array.isArray(parsed.training) ? parsed.training : initial.training,
           trainingInstructions: Array.isArray(parsed.trainingInstructions)
@@ -437,13 +538,17 @@ export function loadStaticStore(): StaticStore {
           trainingChatMessages: Array.isArray(parsed.trainingChatMessages)
             ? parsed.trainingChatMessages
             : initial.trainingChatMessages,
+          contactAiInstructions,
+          contactAiGuideMessages: Array.isArray(parsed.contactAiGuideMessages)
+            ? parsed.contactAiGuideMessages
+            : initial.contactAiGuideMessages,
           voices: Array.isArray(parsed.voices) ? parsed.voices : initial.voices,
           links: Array.isArray(parsed.links) ? parsed.links : initial.links,
           products: Array.isArray(parsed.products) ? parsed.products : initial.products,
           promotionHistory: Array.isArray(parsed.promotionHistory)
             ? parsed.promotionHistory
             : initial.promotionHistory,
-          messages: Array.isArray(parsed.messages) ? parsed.messages : initial.messages,
+          messages,
           activityLogs: Array.isArray(parsed.activityLogs) ? parsed.activityLogs : initial.activityLogs,
         };
       }
@@ -463,9 +568,36 @@ export function saveStaticStore(store: StaticStore): void {
   }
 }
 
+export function computeStaticPendingSummary(messages: MessageRecord[]): PendingQueueSummary {
+  const pendingIncoming = messages.filter(
+    (m) => m.sender === 'contact' && (m.processingStatus === 'pending' || m.processingStatus === 'processing')
+  );
+  const pendingApprovals = messages.filter((m) => m.status === 'pending_approval');
+  const contactSet = new Set([
+    ...pendingIncoming.map((m) => m.contactId),
+    ...pendingApprovals.map((m) => m.contactId),
+  ]);
+  const successfullyReplied = messages.filter(
+    (m) => (m.sender === 'ai' || m.sender === 'owner') && m.status === 'sent'
+  ).length;
+  const failedMessages = messages.filter(
+    (m) => m.sender === 'contact' && m.processingStatus === 'failed'
+  ).length;
+  return {
+    pendingMessages: pendingIncoming.length + pendingApprovals.length,
+    conversationsNeedingReplies: contactSet.size,
+    successfullyReplied,
+    failedMessages,
+  };
+}
+
 export function buildStaticDashboard(): DashboardPayload {
   const s = loadStaticStore();
   const pending = s.messages.filter((m) => m.status === 'pending_approval');
+  const enrichedContacts = s.contacts.map((c) => ({
+    ...c,
+    aiGuideCount: (s.contactAiInstructions || []).filter((i) => i.contactId === c.id && i.active).length,
+  }));
   return {
     telegram: {
       connected: false,
@@ -481,16 +613,17 @@ export function buildStaticDashboard(): DashboardPayload {
     automation: s.automation,
     personality: s.personality,
     metrics: {
-      totalConversations: s.contacts.length,
-      activeContacts: s.contacts.filter((c) => c.automationAllowed && !c.manualTakeover).length,
+      totalConversations: enrichedContacts.length,
+      activeContacts: enrichedContacts.filter((c) => c.automationAllowed && !c.manualTakeover).length,
       messagesReceived: s.messages.filter((m) => m.sender === 'contact').length,
       messagesSent: s.messages.filter((m) => m.sender !== 'contact' && m.status === 'sent').length,
       pendingApprovals: pending.length,
       weeklyPromotionsSent: s.promotionHistory.length,
     },
+    pendingSummary: computeStaticPendingSummary(s.messages),
     recentMessages: s.messages.slice(-12).reverse(),
     pendingQueue: pending.map((m) => {
-      const c = s.contacts.find((x) => x.id === m.contactId);
+      const c = enrichedContacts.find((x) => x.id === m.contactId);
       return {
         id: m.id,
         contact_id: m.contactId,
@@ -503,7 +636,7 @@ export function buildStaticDashboard(): DashboardPayload {
       };
     }),
     activityLogs: s.activityLogs,
-    contacts: s.contacts,
+    contacts: enrichedContacts,
     trainingInstructionsCount: (s.trainingInstructions || []).filter((i) => i.active).length,
   };
 }

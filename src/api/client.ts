@@ -1,33 +1,72 @@
 import type {
   AutomationConfig,
+  ContactAiGuideMessage,
+  ContactAiInstruction,
   ContactRecord,
   DashboardPayload,
   LinkResource,
   MemoryItem,
   MessageRecord,
+  PendingQueueSummary,
   PersonalityConfig,
+  PortalAuthStatus,
   ProductItem,
   PromotionHistoryItem,
   TelegramAccountStatus,
+  TelegramSyncResult,
   TrainingChatMessage,
   TrainingExample,
   TrainingInstruction,
   VoiceClip,
   WeeklyPromotionSettings,
 } from '../types';
-import { buildStaticDashboard, loadStaticStore, saveStaticStore } from './staticFallback';
+import {
+  buildStaticDashboard,
+  computeStaticPendingSummary,
+  loadStaticStore,
+  saveStaticStore,
+} from './staticFallback';
 
 let staticPreviewMode = false;
+let portalSessionToken: string | null = null;
+let onUnauthorizedCallback: (() => void) | null = null;
 
 export function isStaticPreviewMode(): boolean {
   return staticPreviewMode;
+}
+
+export function setPortalSessionToken(token: string | null): void {
+  portalSessionToken = token;
+}
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  onUnauthorizedCallback = handler;
+}
+
+function getDefaultGuideGreeting(contactName: string): ContactAiGuideMessage {
+  return {
+    id: 'cg-welcome',
+    contactId: '',
+    role: 'assistant',
+    content: `Hi! Tell me how I should talk specifically with ${contactName}. Any instruction you give here applies ONLY to ${contactName} and won't affect any other user.`,
+    extractedInstructionIds: [],
+    createdAt: new Date().toISOString(),
+  };
 }
 
 async function request<T>(url: string, options?: RequestInit, fallback?: () => T): Promise<T> {
   if (staticPreviewMode && fallback) {
     return fallback();
   }
-  const res = await fetch(url, options);
+  const headers = new Headers(options?.headers || undefined);
+  if (portalSessionToken && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${portalSessionToken}`);
+  }
+  const res = await fetch(url, {
+    ...options,
+    headers,
+    credentials: 'same-origin',
+  });
   const contentType = res.headers.get('content-type') || '';
   const isJson = contentType.includes('application/json');
 
@@ -43,6 +82,14 @@ async function request<T>(url: string, options?: RequestInit, fallback?: () => T
   const data = await res.json().catch(() => {
     throw new Error(`Invalid JSON response from ${url} (${res.status}).`);
   });
+
+  if (res.status === 401 && !url.startsWith('/api/auth/login')) {
+    portalSessionToken = null;
+    if (onUnauthorizedCallback) {
+      onUnauthorizedCallback();
+    }
+  }
+
   if (!res.ok) {
     throw new Error((data as { error?: string }).error || `Request failed (${res.status})`);
   }
@@ -50,6 +97,54 @@ async function request<T>(url: string, options?: RequestInit, fallback?: () => T
 }
 
 export const api = {
+  // Portal Authentication (logout keeps all SQLite history, AI Guides, and Telegram sessions intact)
+  getAuthStatus: () =>
+    request<PortalAuthStatus>('/api/auth/status', undefined, () => ({
+      authEnabled: false,
+      authenticated: true,
+      username: null,
+    })),
+
+  setupPortalAuth: async (username: string, password: string) => {
+    const res = await request<PortalAuthStatus & { token?: string }>(
+      '/api/auth/setup',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username, password }),
+      },
+      () => {
+        throw new Error('Portal authentication requires the Node.js server (npm start).');
+      }
+    );
+    if (res.token) setPortalSessionToken(res.token);
+    return res;
+  },
+
+  loginPortal: async (username: string, password: string) => {
+    const res = await request<PortalAuthStatus & { token?: string }>(
+      '/api/auth/login',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username, password }),
+      },
+      () => ({ authEnabled: false, authenticated: true, username: null })
+    );
+    if (res.token) setPortalSessionToken(res.token);
+    return res;
+  },
+
+  logoutPortal: async () => {
+    const res = await request<PortalAuthStatus>('/api/auth/logout', { method: 'POST' }, () => ({
+      authEnabled: false,
+      authenticated: true,
+      username: null,
+    }));
+    setPortalSessionToken(null);
+    return res;
+  },
+
   getDashboard: async () => {
     const data = await request<DashboardPayload>('/api/dashboard', undefined, () => buildStaticDashboard());
     if (!data?.personality || !data?.automation || !data?.telegram || !data?.metrics) {
@@ -57,6 +152,52 @@ export const api = {
     }
     return data;
   },
+
+  getPendingStats: () =>
+    request<PendingQueueSummary>('/api/pending/stats', undefined, () =>
+      computeStaticPendingSummary(loadStaticStore().messages)
+    ),
+
+  processPending: (retryFailed = false) =>
+    request<{
+      processedReplies: number;
+      queuedPendingApproval: number;
+      failedReplies: number;
+      floodWaitSeconds: number | null;
+      pendingSummary: PendingQueueSummary;
+    }>(
+      '/api/pending/process',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ retryFailed }),
+      },
+      () => ({
+        processedReplies: 0,
+        queuedPendingApproval: 0,
+        failedReplies: 0,
+        floodWaitSeconds: null,
+        pendingSummary: computeStaticPendingSummary(loadStaticStore().messages),
+      })
+    ),
+
+  syncTelegram: (retryFailed = false) =>
+    request<TelegramSyncResult>(
+      '/api/telegram/sync',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ retryFailed }),
+      },
+      () => ({
+        syncedDialogs: 0,
+        syncedMessages: 0,
+        processedReplies: 0,
+        queuedPendingApproval: 0,
+        failedReplies: 0,
+        floodWaitSeconds: null,
+      })
+    ),
 
   updateAutomation: (patch: Partial<AutomationConfig>) =>
     request<AutomationConfig>(
@@ -200,7 +341,7 @@ export const api = {
           {
             id: `tc-a-${Date.now() + 1}`,
             role: 'assistant',
-            content: `Achha samajh gayi! Maine "${message}" save kar liya hai 😊`,
+            content: `Achha samajh gayi! Maine "${message}" save kar liya hai 👍`,
             extractedInstructionIds: [instrId],
             createdAt: now,
           },
@@ -410,6 +551,7 @@ export const api = {
       },
       () => {
         const s = loadStaticStore();
+        const now = new Date().toISOString();
         s.contacts.unshift({
           id: `c-${Date.now()}`,
           telegramUserId: `tg_${Math.floor(1000000 + Math.random() * 8999999)}`,
@@ -425,11 +567,22 @@ export const api = {
           promotionalOptIn: true,
           lastPromotedAt: null,
           notes: payload.notes || '',
-          lastMessageAt: new Date().toISOString(),
+          lastMessageAt: now,
           flirtyModeEnabled: false,
           flirtIntensity: 30,
           flirtResponseDelaySeconds: 15,
           flirtUpdatedAt: null,
+          personalityMode: 'normal',
+          customPersonalityPrompt: '',
+          salesModeEnabled: false,
+          salesProductInstructions: '',
+          salesUpdatedAt: null,
+          avatarUrl: null,
+          onlineStatus: 'unknown',
+          lastSeenAt: null,
+          unreadCount: 0,
+          lastMessagePreview: '',
+          aiGuideCount: 0,
         });
         saveStaticStore(s);
         return s.contacts;
@@ -445,10 +598,13 @@ export const api = {
       },
       () => {
         const s = loadStaticStore();
+        const now = new Date().toISOString();
         const flirtChanged =
           patch.flirtyModeEnabled !== undefined ||
           patch.flirtIntensity !== undefined ||
           patch.flirtResponseDelaySeconds !== undefined;
+        const salesChanged =
+          patch.salesModeEnabled !== undefined || patch.salesProductInstructions !== undefined;
         s.contacts = s.contacts.map((c) =>
           c.id === id
             ? {
@@ -462,7 +618,8 @@ export const api = {
                   patch.flirtResponseDelaySeconds !== undefined
                     ? Math.max(15, Math.round(patch.flirtResponseDelaySeconds))
                     : c.flirtResponseDelaySeconds,
-                flirtUpdatedAt: flirtChanged ? new Date().toISOString() : c.flirtUpdatedAt,
+                flirtUpdatedAt: flirtChanged ? now : c.flirtUpdatedAt,
+                salesUpdatedAt: salesChanged ? now : c.salesUpdatedAt,
               }
             : c
         );
@@ -470,6 +627,224 @@ export const api = {
         return s.contacts.find((c) => c.id === id)!;
       }
     ),
+
+  // Per-Contact Isolated AI Guide APIs
+  getContactGuide: (contactId: string) =>
+    request<{
+      contact: ContactRecord;
+      instructions: ContactAiInstruction[];
+      chatMessages: ContactAiGuideMessage[];
+    }>(`/api/contacts/${contactId}/guide`, undefined, () => {
+      const s = loadStaticStore();
+      const contact = s.contacts.find((c) => c.id === contactId) || s.contacts[0];
+      const instructions = (s.contactAiInstructions || []).filter((i) => i.contactId === contact.id);
+      let chatMessages = (s.contactAiGuideMessages || []).filter((m) => m.contactId === contact.id);
+      if (chatMessages.length === 0) {
+        chatMessages = [{ ...getDefaultGuideGreeting(contact.displayName), contactId: contact.id }];
+      }
+      return { contact, instructions, chatMessages };
+    }),
+
+  sendContactGuideChat: (contactId: string, message: string) =>
+    request<{
+      contact: ContactRecord;
+      instructions: ContactAiInstruction[];
+      chatMessages: ContactAiGuideMessage[];
+      engineUsed: string;
+    }>(
+      `/api/contacts/${contactId}/guide/chat`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message }),
+      },
+      () => {
+        const s = loadStaticStore();
+        const contact = s.contacts.find((c) => c.id === contactId) || s.contacts[0];
+        const now = new Date().toISOString();
+        const instrId = `cgi-${Date.now()}`;
+        const newInstr: ContactAiInstruction = {
+          id: instrId,
+          contactId: contact.id,
+          instruction: message,
+          category: 'general',
+          active: true,
+          sourceMessageId: null,
+          createdAt: now,
+          updatedAt: now,
+        };
+        s.contactAiInstructions = [newInstr, ...(s.contactAiInstructions || [])];
+        const existingMsgs = (s.contactAiGuideMessages || []).filter((m) => m.contactId === contact.id);
+        const seedMsgs =
+          existingMsgs.length === 0
+            ? [{ ...getDefaultGuideGreeting(contact.displayName), contactId: contact.id }]
+            : [];
+        s.contactAiGuideMessages = [
+          ...(s.contactAiGuideMessages || []),
+          ...seedMsgs,
+          {
+            id: `cgu-${Date.now()}`,
+            contactId: contact.id,
+            role: 'user',
+            content: message,
+            extractedInstructionIds: [instrId],
+            createdAt: now,
+          },
+          {
+            id: `cga-${Date.now() + 1}`,
+            contactId: contact.id,
+            role: 'assistant',
+            content: `Got it 👍 I saved "${message}" strictly for ${contact.displayName}. Other users will not be affected.`,
+            extractedInstructionIds: [instrId],
+            createdAt: now,
+          },
+        ];
+        saveStaticStore(s);
+        return {
+          contact,
+          instructions: s.contactAiInstructions.filter((i) => i.contactId === contact.id),
+          chatMessages: s.contactAiGuideMessages.filter((m) => m.contactId === contact.id),
+          engineUsed: 'static-preview',
+        };
+      }
+    ),
+
+  addContactGuideInstruction: (
+    contactId: string,
+    instruction: string,
+    category: ContactAiInstruction['category']
+  ) =>
+    request<{ contact: ContactRecord; instructions: ContactAiInstruction[] }>(
+      `/api/contacts/${contactId}/guide/instructions`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ instruction, category }),
+      },
+      () => {
+        const s = loadStaticStore();
+        const contact = s.contacts.find((c) => c.id === contactId) || s.contacts[0];
+        const now = new Date().toISOString();
+        s.contactAiInstructions = [
+          {
+            id: `cgi-${Date.now()}`,
+            contactId: contact.id,
+            instruction,
+            category,
+            active: true,
+            sourceMessageId: null,
+            createdAt: now,
+            updatedAt: now,
+          },
+          ...(s.contactAiInstructions || []),
+        ];
+        saveStaticStore(s);
+        return {
+          contact,
+          instructions: s.contactAiInstructions.filter((i) => i.contactId === contact.id),
+        };
+      }
+    ),
+
+  updateContactGuideInstruction: (
+    contactId: string,
+    instructionId: string,
+    patch: Partial<Pick<ContactAiInstruction, 'instruction' | 'category' | 'active'>>
+  ) =>
+    request<{ contact: ContactRecord; instructions: ContactAiInstruction[] }>(
+      `/api/contacts/${contactId}/guide/instructions/${instructionId}`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      },
+      () => {
+        const s = loadStaticStore();
+        const contact = s.contacts.find((c) => c.id === contactId) || s.contacts[0];
+        s.contactAiInstructions = (s.contactAiInstructions || []).map((i) =>
+          i.id === instructionId && i.contactId === contact.id
+            ? { ...i, ...patch, updatedAt: new Date().toISOString() }
+            : i
+        );
+        saveStaticStore(s);
+        return {
+          contact,
+          instructions: s.contactAiInstructions.filter((i) => i.contactId === contact.id),
+        };
+      }
+    ),
+
+  deleteContactGuideInstruction: (contactId: string, instructionId: string) =>
+    request<{ contact: ContactRecord; instructions: ContactAiInstruction[] }>(
+      `/api/contacts/${contactId}/guide/instructions/${instructionId}`,
+      { method: 'DELETE' },
+      () => {
+        const s = loadStaticStore();
+        const contact = s.contacts.find((c) => c.id === contactId) || s.contacts[0];
+        s.contactAiInstructions = (s.contactAiInstructions || []).filter(
+          (i) => !(i.id === instructionId && i.contactId === contact.id)
+        );
+        saveStaticStore(s);
+        return {
+          contact,
+          instructions: s.contactAiInstructions.filter((i) => i.contactId === contact.id),
+        };
+      }
+    ),
+
+  resetContactGuide: (
+    contactId: string,
+    options?: { clearInstructions?: boolean; clearChat?: boolean }
+  ) =>
+    request<{
+      contact: ContactRecord;
+      instructions: ContactAiInstruction[];
+      chatMessages: ContactAiGuideMessage[];
+    }>(
+      `/api/contacts/${contactId}/guide/reset`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(options || { clearInstructions: true, clearChat: true }),
+      },
+      () => {
+        const s = loadStaticStore();
+        const contact = s.contacts.find((c) => c.id === contactId) || s.contacts[0];
+        if (options?.clearInstructions !== false) {
+          s.contactAiInstructions = (s.contactAiInstructions || []).filter(
+            (i) => i.contactId !== contact.id
+          );
+        }
+        if (options?.clearChat !== false) {
+          s.contactAiGuideMessages = (s.contactAiGuideMessages || []).filter(
+            (m) => m.contactId !== contact.id
+          );
+        }
+        saveStaticStore(s);
+        return {
+          contact,
+          instructions: s.contactAiInstructions.filter((i) => i.contactId === contact.id),
+          chatMessages: [{ ...getDefaultGuideGreeting(contact.displayName), contactId: contact.id }],
+        };
+      }
+    ),
+
+  getContactHistory: (contactId: string) =>
+    request<{
+      contact: ContactRecord;
+      messages: MessageRecord[];
+      instructions: ContactAiInstruction[];
+      memories: MemoryItem[];
+    }>(`/api/contacts/${contactId}/history`, undefined, () => {
+      const s = loadStaticStore();
+      const contact = s.contacts.find((c) => c.id === contactId) || s.contacts[0];
+      return {
+        contact,
+        messages: s.messages.filter((m) => m.contactId === contact.id),
+        instructions: (s.contactAiInstructions || []).filter((i) => i.contactId === contact.id),
+        memories: s.memories.filter((m) => m.contactId === contact.id),
+      };
+    }),
 
   getMemories: (contactId: string) =>
     request<MemoryItem[]>(
@@ -673,20 +1048,45 @@ export const api = {
       }
     ),
 
-  getConversation: (contactId: string) =>
-    request<{ contact: ContactRecord; messages: MessageRecord[]; memories: MemoryItem[] }>(
-      `/api/conversations/${contactId}`,
-      undefined,
+  getConversation: (contactId: string, markRead = false) =>
+    request<{
+      contact: ContactRecord;
+      messages: MessageRecord[];
+      memories: MemoryItem[];
+      instructions?: ContactAiInstruction[];
+    }>(`/api/conversations/${contactId}${markRead ? '?markRead=1' : ''}`, undefined, () => {
+      const s = loadStaticStore();
+      const contact = s.contacts.find((c) => c.id === contactId) || s.contacts[0];
+      if (markRead) {
+        s.contacts = s.contacts.map((c) => (c.id === contact.id ? { ...c, unreadCount: 0 } : c));
+        s.messages = s.messages.map((m) =>
+          m.contactId === contact.id ? { ...m, readStatus: 'read' } : m
+        );
+        saveStaticStore(s);
+      }
+      return {
+        contact,
+        messages: s.messages.filter((m) => m.contactId === contact.id),
+        memories: s.memories.filter((m) => m.contactId === contact.id),
+        instructions: (s.contactAiInstructions || []).filter((i) => i.contactId === contact.id),
+      };
+    }),
+
+  markConversationRead: (contactId: string) =>
+    request<{ contact: ContactRecord }>(
+      `/api/conversations/${contactId}/mark-read`,
+      { method: 'POST' },
       () => {
         const s = loadStaticStore();
-        const contact = s.contacts.find((c) => c.id === contactId) || s.contacts[0];
-        return {
-          contact,
-          messages: s.messages.filter((m) => m.contactId === contact.id),
-          memories: s.memories.filter((m) => m.contactId === contact.id),
-        };
+        s.contacts = s.contacts.map((c) => (c.id === contactId ? { ...c, unreadCount: 0 } : c));
+        s.messages = s.messages.map((m) =>
+          m.contactId === contactId ? { ...m, readStatus: 'read' } : m
+        );
+        saveStaticStore(s);
+        return { contact: s.contacts.find((c) => c.id === contactId)! };
       }
     ),
+
   sendManualReply: (contactId: string, content: string) =>
     request<MessageRecord[]>(
       `/api/conversations/${contactId}/manual-reply`,
@@ -697,6 +1097,7 @@ export const api = {
       },
       () => {
         const s = loadStaticStore();
+        const now = new Date().toISOString();
         s.messages.push({
           id: `msg-${Date.now()}`,
           contactId,
@@ -712,8 +1113,18 @@ export const api = {
           matchedVoiceId: null,
           matchedLinkId: null,
           matchedProductId: null,
-          createdAt: new Date().toISOString(),
+          telegramMessageId: null,
+          readStatus: 'read',
+          processingStatus: 'replied',
+          processingError: null,
+          replyAttempts: 0,
+          createdAt: now,
         });
+        s.contacts = s.contacts.map((c) =>
+          c.id === contactId
+            ? { ...c, unreadCount: 0, lastMessageAt: now, lastMessagePreview: content.slice(0, 160) }
+            : c
+        );
         saveStaticStore(s);
         return s.messages.filter((m) => m.contactId === contactId);
       }
@@ -734,7 +1145,9 @@ export const api = {
       () => {
         const s = loadStaticStore();
         s.messages = s.messages.map((m) =>
-          m.id === messageId ? { ...m, content: editedContent, status: 'sent' } : m
+          m.id === messageId
+            ? { ...m, content: editedContent, status: 'sent', processingStatus: 'replied' }
+            : m
         );
         saveStaticStore(s);
         return { ok: true };
@@ -744,7 +1157,7 @@ export const api = {
     request<{ ok: boolean }>(`/api/messages/${messageId}/reject`, { method: 'POST' }, () => {
       const s = loadStaticStore();
       s.messages = s.messages.map((m) =>
-        m.id === messageId ? { ...m, status: 'blocked' } : m
+        m.id === messageId ? { ...m, status: 'blocked', processingStatus: 'skipped' } : m
       );
       saveStaticStore(s);
       return { ok: true };

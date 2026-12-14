@@ -1,13 +1,33 @@
 import React from 'react';
-import { Check, Clock, Cpu, Hand, Send, Settings2, Sparkles, X } from 'lucide-react';
-import { api } from '../api/client';
+import {
+  Bot,
+  Check,
+  Clock,
+  Cpu,
+  Hand,
+  History,
+  MessageSquare,
+  PauseCircle,
+  PlayCircle,
+  RefreshCw,
+  Send,
+  Settings2,
+  ShoppingBag,
+  Sparkles,
+  X,
+} from 'lucide-react';
+import { api, isStaticPreviewMode } from '../api/client';
 import type {
   AutomationConfig,
   ContactRecord,
   MemoryItem,
   MessageRecord,
+  PendingQueueSummary,
   TrainingScope,
 } from '../types';
+import { ContactAiGuideModal } from './ContactAiGuideModal';
+import { ContactHistoryModal } from './ContactHistoryModal';
+import { ContactSalesModal } from './ContactSalesModal';
 
 interface ConversationMonitorViewProps {
   contacts: ContactRecord[];
@@ -15,8 +35,10 @@ interface ConversationMonitorViewProps {
   onSelectContact: (contactId: string) => void;
   assistantName: string;
   automation: AutomationConfig;
+  pendingSummary?: PendingQueueSummary;
   onAutomationChange: (next: AutomationConfig) => void;
   onRefreshAll: () => Promise<void>;
+  onSyncAndProcess: (retryFailed?: boolean) => Promise<string | null>;
 }
 
 function getFlirtTierLabel(intensity: number): string {
@@ -27,7 +49,7 @@ function getFlirtTierLabel(intensity: number): string {
 }
 
 function formatFlirtUpdatedAt(iso: string | null): string {
-  if (!iso) return 'Default (Never modified)';
+  if (!iso) return 'Default';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return 'Default';
   return d.toLocaleString([], {
@@ -38,14 +60,71 @@ function formatFlirtUpdatedAt(iso: string | null): string {
   });
 }
 
+function formatShortTime(iso: string | null): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+function formatOnlineLabel(status: ContactRecord['onlineStatus']): string {
+  if (status === 'online') return 'Online';
+  if (status === 'recently') return 'Recently seen';
+  if (status === 'offline') return 'Offline';
+  return 'Status unknown';
+}
+
+function getInitials(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return '?';
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+}
+
+const ContactAvatar: React.FC<{ contact: ContactRecord; size?: 'sm' | 'md' }> = ({
+  contact,
+  size = 'md',
+}) => {
+  const [imgFailed, setImgFailed] = React.useState(false);
+
+  React.useEffect(() => {
+    setImgFailed(false);
+  }, [contact.avatarUrl]);
+
+  const dims = size === 'sm' ? 'h-9 w-9 text-xs' : 'h-10 w-10 text-xs';
+
+  if (contact.avatarUrl && !imgFailed) {
+    return (
+      <img
+        src={contact.avatarUrl}
+        alt={`${contact.displayName} profile`}
+        referrerPolicy="no-referrer"
+        onError={() => setImgFailed(true)}
+        className={`${dims} shrink-0 rounded-full border border-slate-200 object-cover bg-slate-100`}
+      />
+    );
+  }
+
+  return (
+    <div
+      aria-hidden="true"
+      className={`${dims} flex shrink-0 items-center justify-center rounded-full border border-slate-200 bg-slate-100 font-semibold text-slate-700`}
+    >
+      {getInitials(contact.displayName)}
+    </div>
+  );
+};
+
 export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = ({
   contacts,
   selectedContactId,
   onSelectContact,
   assistantName,
   automation,
+  pendingSummary,
   onAutomationChange,
   onRefreshAll,
+  onSyncAndProcess,
 }) => {
   const [messages, setMessages] = React.useState<MessageRecord[]>([]);
   const [memories, setMemories] = React.useState<MemoryItem[]>([]);
@@ -57,6 +136,14 @@ export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = (
   const [savingContactId, setSavingContactId] = React.useState<string | null>(null);
   const [intensityDrafts, setIntensityDrafts] = React.useState<Record<string, number>>({});
   const [delayDraft, setDelayDraft] = React.useState<number>(15);
+  const [customPromptDraft, setCustomPromptDraft] = React.useState('');
+  const [searchQuery, setSearchQuery] = React.useState('');
+  const [syncing, setSyncing] = React.useState(false);
+  const [syncNotice, setSyncNotice] = React.useState<string | null>(null);
+
+  const [guideModalContact, setGuideModalContact] = React.useState<ContactRecord | null>(null);
+  const [salesModalContact, setSalesModalContact] = React.useState<ContactRecord | null>(null);
+  const [historyModalContact, setHistoryModalContact] = React.useState<ContactRecord | null>(null);
 
   const [lastEvaluation, setLastEvaluation] = React.useState<{
     action: string;
@@ -112,29 +199,48 @@ export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = (
   React.useEffect(() => {
     if (activeContact) {
       setDelayDraft(Math.max(15, activeContact.flirtResponseDelaySeconds || 15));
+      setCustomPromptDraft(activeContact.customPersonalityPrompt || '');
     }
-  }, [activeContact?.id, activeContact?.flirtResponseDelaySeconds]);
+  }, [
+    activeContact?.id,
+    activeContact?.flirtResponseDelaySeconds,
+    activeContact?.customPersonalityPrompt,
+  ]);
 
-  const loadThread = React.useCallback(async (contactId: string) => {
-    const res = await api.getConversation(contactId);
+  const loadThread = React.useCallback(async (contactId: string, markRead = false) => {
+    const res = await api.getConversation(contactId, markRead);
     setMessages(res.messages);
     setMemories(res.memories);
   }, []);
 
   React.useEffect(() => {
     if (activeContact) {
-      loadThread(activeContact.id).catch(() => {});
+      loadThread(activeContact.id, activeContact.unreadCount > 0).catch(() => {});
     }
   }, [activeContact?.id, loadThread]);
 
-  const handleUpdateContactFlirt = async (
+  // Real-time background message sync & thread polling (paused when in static preview mode)
+  React.useEffect(() => {
+    if (isStaticPreviewMode() || !activeContact) return;
+    const timer = window.setInterval(() => {
+      loadThread(activeContact.id).catch(() => {});
+      onRefreshAll().catch(() => {});
+    }, 6000);
+    return () => window.clearInterval(timer);
+  }, [activeContact?.id, loadThread, onRefreshAll]);
+
+  const handleOpenChat = async (contact: ContactRecord) => {
+    onSelectContact(contact.id);
+    if (contact.unreadCount > 0) {
+      await api.markConversationRead(contact.id).catch(() => {});
+      await onRefreshAll();
+    }
+  };
+
+  const handleUpdateContact = async (
     contact: ContactRecord,
-    patch: Partial<
-      Pick<
-        ContactRecord,
-        'flirtyModeEnabled' | 'flirtIntensity' | 'flirtResponseDelaySeconds'
-      >
-    >
+    patch: Partial<ContactRecord>,
+    errorLabel = 'Could not update contact setting.'
   ) => {
     setContactActionError(null);
     setSavingContactId(contact.id);
@@ -142,23 +248,22 @@ export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = (
       await api.updateContact(contact.id, patch);
       await onRefreshAll();
     } catch (err) {
-      setContactActionError((err as Error).message || 'Could not update Flirty Mode setting.');
+      setContactActionError((err as Error).message || errorLabel);
     } finally {
       setSavingContactId(null);
     }
   };
 
-  const handleToggleTakeover = async () => {
-    if (!activeContact) return;
-    setContactActionError(null);
-    try {
-      await api.updateContact(activeContact.id, {
-        manualTakeover: !activeContact.manualTakeover,
-      });
-      await onRefreshAll();
-    } catch (err) {
-      setContactActionError((err as Error).message || 'Could not update takeover setting.');
-    }
+  const handlePauseToggle = async (contact: ContactRecord) => {
+    const currentlyPaused = contact.manualTakeover || !contact.automationAllowed;
+    await handleUpdateContact(
+      contact,
+      {
+        automationAllowed: currentlyPaused ? true : false,
+        manualTakeover: currentlyPaused ? false : true,
+      },
+      'Could not update AI pause status.'
+    );
   };
 
   const handleSendManual = async (e: React.FormEvent) => {
@@ -226,40 +331,107 @@ export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = (
     setShowRules(false);
   };
 
+  const handleSync = async (retryFailed = false) => {
+    setSyncing(true);
+    setSyncNotice(null);
+    try {
+      const msg = await onSyncAndProcess(retryFailed);
+      setSyncNotice(msg);
+      if (activeContact) {
+        await loadThread(activeContact.id);
+      }
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const filteredContacts = contacts.filter((c) => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      c.displayName.toLowerCase().includes(q) ||
+      c.username.toLowerCase().includes(q) ||
+      c.lastMessagePreview.toLowerCase().includes(q)
+    );
+  });
+
   const activeFlirtIntensity = activeContact
     ? intensityDrafts[activeContact.id] ?? activeContact.flirtIntensity ?? 30
     : 30;
 
   return (
     <div className="space-y-6">
-      {/* Top Automation Settings Drawer Toggle */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-5 py-3.5">
-        <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600">
+      {/* Top Engine, Pending Queue Summary & Sync Controls */}
+      <div className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white px-5 py-3.5 lg:flex-row lg:items-center lg:justify-between">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-600 tabular-nums">
           <span>
-            Engine Model: <strong className="font-mono text-slate-900">{automation.activeAiModel}</strong>
+            Model: <strong className="font-mono text-slate-900">{automation.activeAiModel}</strong>
           </span>
           <span aria-hidden="true">·</span>
           <span>
-            Default Delay: <strong className="font-mono tabular-nums text-slate-900">{automation.defaultDelaySeconds}s</strong>
+            Pending: <strong className="font-mono text-slate-900">{pendingSummary?.pendingMessages ?? 0}</strong>
           </span>
           <span aria-hidden="true">·</span>
           <span>
-            Honest AI Disclosure: <strong className="text-slate-900">{automation.honestAiDisclosure ? 'On' : 'Off'}</strong>
+            Need Reply:{' '}
+            <strong className="font-mono text-slate-900">
+              {pendingSummary?.conversationsNeedingReplies ?? 0}
+            </strong>
           </span>
           <span aria-hidden="true">·</span>
           <span>
-            Sensitive Topic Pause: <strong className="text-slate-900">{automation.sensitiveTopicPause ? 'On' : 'Off'}</strong>
+            Replied:{' '}
+            <strong className="font-mono text-emerald-700">
+              {pendingSummary?.successfullyReplied ?? 0}
+            </strong>
+          </span>
+          <span aria-hidden="true">·</span>
+          <span>
+            Failed:{' '}
+            <strong
+              className={`font-mono ${(pendingSummary?.failedMessages ?? 0) > 0 ? 'text-red-700' : 'text-slate-900'}`}
+            >
+              {pendingSummary?.failedMessages ?? 0}
+            </strong>
           </span>
         </div>
-        <button
-          type="button"
-          onClick={() => setShowRules(!showRules)}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
-        >
-          <Settings2 className="h-3.5 w-3.5" />
-          <span>{showRules ? 'Hide Automation Rules' : 'Configure Automation & Model'}</span>
-        </button>
+
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            disabled={syncing}
+            onClick={() => handleSync(false)}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
+            <span>{syncing ? 'Syncing...' : 'Sync & Process Pending'}</span>
+          </button>
+          {(pendingSummary?.failedMessages ?? 0) > 0 && (
+            <button
+              type="button"
+              disabled={syncing}
+              onClick={() => handleSync(true)}
+              className="rounded-lg border border-red-200 bg-red-50 px-3 py-1.5 text-xs font-medium text-red-800 hover:bg-red-100 whitespace-nowrap"
+            >
+              Retry Failed
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setShowRules(!showRules)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+          >
+            <Settings2 className="h-3.5 w-3.5" />
+            <span>{showRules ? 'Hide Rules' : 'Automation & Model'}</span>
+          </button>
+        </div>
       </div>
+
+      {syncNotice && (
+        <div className="rounded-lg border border-slate-200 bg-white px-4 py-2.5 text-xs text-slate-700">
+          {syncNotice}
+        </div>
+      )}
 
       {showRules && (
         <form
@@ -398,19 +570,35 @@ export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = (
 
       {/* Main Split Monitor */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-        {/* Thread Selector with Per-Contact Flirty Mode Quick Controls */}
-        <section className="rounded-xl border border-slate-200 bg-white lg:col-span-5 overflow-hidden">
-          <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3">
-            <h2 className="text-sm font-semibold text-slate-900">Conversations</h2>
-            <span className="text-xs text-slate-500 tabular-nums">
-              {contacts.filter((c) => c.flirtyModeEnabled).length} Flirty Active
-            </span>
+        {/* Complete User List with Statuses & Individual Action Controls */}
+        <section className="rounded-xl border border-slate-200 bg-white lg:col-span-5 overflow-hidden flex flex-col">
+          <div className="border-b border-slate-200 px-4 py-3 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold text-slate-900">
+                Conversations ({contacts.length})
+              </h2>
+              <span className="text-xs text-slate-500 tabular-nums">
+                {contacts.filter((c) => c.salesModeEnabled).length} Sales ·{' '}
+                {contacts.filter((c) => c.flirtyModeEnabled).length} Flirty
+              </span>
+            </div>
+            <input
+              type="search"
+              aria-label="Filter conversations"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search name, @username, or preview..."
+              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+            />
           </div>
-          <div className="divide-y divide-slate-200 max-h-[680px] overflow-y-auto">
-            {contacts.map((c) => {
+
+          <div className="divide-y divide-slate-200 max-h-[760px] overflow-y-auto">
+            {filteredContacts.map((c) => {
               const selected = activeContact?.id === c.id;
               const currentIntensity = intensityDrafts[c.id] ?? c.flirtIntensity ?? 30;
               const isBusy = savingContactId === c.id;
+              const aiPaused = c.manualTakeover || !c.automationAllowed;
+
               return (
                 <div
                   key={c.id}
@@ -418,102 +606,153 @@ export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = (
                     selected ? 'bg-blue-50/70' : 'hover:bg-slate-50/80'
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-2">
+                  {/* Row 1: Avatar + Name + Username + Timestamp + Unread */}
+                  <div className="flex items-start gap-3">
+                    <ContactAvatar contact={c} size="sm" />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="min-w-0 flex items-baseline gap-1.5">
+                          <span className="text-sm font-semibold text-slate-900 truncate">
+                            {c.displayName}
+                          </span>
+                          {c.username && (
+                            <span className="font-mono text-[11px] text-slate-500 truncate">
+                              {c.username}
+                            </span>
+                          )}
+                        </div>
+                        <span className="font-mono text-[11px] text-slate-400 tabular-nums shrink-0">
+                          {formatShortTime(c.lastMessageAt)}
+                        </span>
+                      </div>
+
+                      <p className="mt-0.5 text-xs text-slate-600 truncate">
+                        {c.lastMessagePreview || c.notes || 'No recent messages synced yet.'}
+                      </p>
+
+                      {/* Clean unboxed dot-separated status line */}
+                      <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-slate-500 tabular-nums">
+                        <span
+                          className={
+                            c.onlineStatus === 'online' ? 'font-medium text-emerald-700' : 'text-slate-500'
+                          }
+                        >
+                          {formatOnlineLabel(c.onlineStatus)}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className={c.unreadCount > 0 ? 'font-semibold text-blue-700' : ''}>
+                          Unread: {c.unreadCount}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className={aiPaused ? 'font-medium text-amber-700' : 'text-emerald-700 font-medium'}>
+                          {aiPaused ? 'AI Paused' : 'AI Active'}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span>
+                          {c.personalityMode === 'custom' ? 'Custom Persona' : 'Normal'}
+                          {(c.aiGuideCount || 0) > 0 ? ` (${c.aiGuideCount} guide)` : ''}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className={c.salesModeEnabled ? 'font-medium text-emerald-700' : ''}>
+                          Sales {c.salesModeEnabled ? 'ON' : 'OFF'}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className={c.flirtyModeEnabled ? 'font-medium text-rose-700' : ''}>
+                          Flirty {c.flirtyModeEnabled ? `${currentIntensity}%` : 'OFF'}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Row 2: All 6 Required Action Buttons Beside Every User */}
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
-                      onClick={() => onSelectContact(c.id)}
-                      className="min-w-0 flex-1 text-left focus:outline-none"
+                      aria-label={`Open Chat for ${c.displayName}`}
+                      onClick={() => handleOpenChat(c)}
+                      className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                        selected
+                          ? 'border-blue-600 bg-blue-600 text-white'
+                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                      }`}
                     >
-                      <div className="text-sm font-semibold text-slate-900 truncate">
-                        {c.displayName}
-                      </div>
-                      <div className="mt-0.5 text-xs text-slate-500 truncate">
-                        {c.relationshipCategory} · {c.manualTakeover ? 'Manual' : 'AI Active'}
-                      </div>
+                      <MessageSquare className="h-3 w-3" />
+                      <span>Open Chat</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      aria-label={`AI Guide for ${c.displayName}`}
+                      onClick={() => setGuideModalContact(c)}
+                      className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                        (c.aiGuideCount || 0) > 0
+                          ? 'border-blue-300 bg-blue-50 text-blue-800 hover:bg-blue-100'
+                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      <Bot className="h-3 w-3" />
+                      <span>AI Guide</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      aria-label={`Sales Mode for ${c.displayName}`}
+                      onClick={() => setSalesModalContact(c)}
+                      className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                        c.salesModeEnabled
+                          ? 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      <ShoppingBag className="h-3 w-3" />
+                      <span>Sales Mode</span>
                     </button>
 
                     <button
                       type="button"
                       aria-pressed={c.flirtyModeEnabled}
-                      aria-label={`❤️ Flirty Mode for ${c.displayName}: ${c.flirtyModeEnabled ? 'ON' : 'OFF'}`}
+                      aria-label={`Flirty Mode for ${c.displayName}: ${c.flirtyModeEnabled ? 'ON' : 'OFF'}`}
                       disabled={isBusy}
                       onClick={() =>
-                        handleUpdateContactFlirt(c, {
+                        handleUpdateContact(c, {
                           flirtyModeEnabled: !c.flirtyModeEnabled,
                         })
                       }
-                      className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 disabled:opacity-60 ${
+                      className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 disabled:opacity-60 ${
                         c.flirtyModeEnabled
                           ? 'border-rose-300 bg-rose-50 text-rose-800 hover:bg-rose-100'
                           : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
                       }`}
                     >
                       <span aria-hidden="true">❤️</span>
-                      <span>Flirty Mode: {c.flirtyModeEnabled ? 'ON' : 'OFF'}</span>
+                      <span>Flirty Mode</span>
                     </button>
-                  </div>
 
-                  {/* Per-Contact Flirty Mode Metadata & Quick Manual Intensity Adjustment */}
-                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-600 tabular-nums">
-                    <span>
-                      Flirty Mode:{' '}
-                      <strong className={c.flirtyModeEnabled ? 'text-rose-700' : 'text-slate-800'}>
-                        {c.flirtyModeEnabled ? 'ON' : 'OFF'}
-                      </strong>
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span>
-                      Intensity: <strong className="font-mono text-slate-900">{currentIntensity}%</strong> (
-                      {getFlirtTierLabel(currentIntensity)})
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span>Updated: {formatFlirtUpdatedAt(c.flirtUpdatedAt)}</span>
-                  </div>
-
-                  <div className="flex items-center gap-2.5">
-                    <label
-                      htmlFor={`list-flirt-intensity-${c.id}`}
-                      className="text-xs text-slate-500 whitespace-nowrap"
-                    >
-                      Manual Intensity
-                    </label>
-                    <input
-                      id={`list-flirt-intensity-${c.id}`}
-                      type="range"
-                      min={30}
-                      max={100}
-                      step={5}
-                      value={currentIntensity}
+                    <button
+                      type="button"
+                      aria-pressed={aiPaused}
+                      aria-label={`${aiPaused ? 'Resume AI' : 'Pause AI'} for ${c.displayName}`}
                       disabled={isBusy}
-                      onChange={(e) =>
-                        setIntensityDrafts((prev) => ({
-                          ...prev,
-                          [c.id]: Number(e.target.value),
-                        }))
-                      }
-                      onMouseUp={(e) => {
-                        const val = Number((e.target as HTMLInputElement).value);
-                        if (val !== c.flirtIntensity) {
-                          handleUpdateContactFlirt(c, { flirtIntensity: val });
-                        }
-                      }}
-                      onTouchEnd={(e) => {
-                        const val = Number((e.target as HTMLInputElement).value);
-                        if (val !== c.flirtIntensity) {
-                          handleUpdateContactFlirt(c, { flirtIntensity: val });
-                        }
-                      }}
-                      onKeyUp={(e) => {
-                        const val = Number((e.target as HTMLInputElement).value);
-                        if (val !== c.flirtIntensity) {
-                          handleUpdateContactFlirt(c, { flirtIntensity: val });
-                        }
-                      }}
-                      className="flex-1 accent-rose-600 cursor-pointer"
-                    />
-                    <span className="w-10 text-right font-mono text-xs font-medium text-slate-800 tabular-nums">
-                      {currentIntensity}%
-                    </span>
+                      onClick={() => handlePauseToggle(c)}
+                      className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 disabled:opacity-60 ${
+                        aiPaused
+                          ? 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      {aiPaused ? <PlayCircle className="h-3 w-3" /> : <PauseCircle className="h-3 w-3" />}
+                      <span>{aiPaused ? 'Resume AI' : 'Pause AI'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      aria-label={`View History for ${c.displayName}`}
+                      onClick={() => setHistoryModalContact(c)}
+                      className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
+                    >
+                      <History className="h-3 w-3" />
+                      <span>View History</span>
+                    </button>
                   </div>
                 </div>
               );
@@ -521,26 +760,120 @@ export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = (
           </div>
         </section>
 
-        {/* Active Conversation & Pipeline Evaluator */}
+        {/* Active Conversation, Multi-Personality Controls & Pipeline Evaluator */}
         {activeContact && (
           <section className="rounded-xl border border-slate-200 bg-white lg:col-span-7 flex flex-col">
             <div className="border-b border-slate-200 px-5 py-4 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h2 className="text-sm font-semibold text-slate-900">
-                    {activeContact.displayName}
-                  </h2>
-                  <div className="text-xs text-slate-500">
-                    {activeContact.relationshipCategory} · {memories.length} stored memories
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  <ContactAvatar contact={activeContact} size="md" />
+                  <div className="min-w-0">
+                    <div className="flex items-baseline gap-2">
+                      <h2 className="text-sm font-semibold text-slate-900 truncate">
+                        {activeContact.displayName}
+                      </h2>
+                      {activeContact.username && (
+                        <span className="font-mono text-xs text-slate-500 truncate">
+                          {activeContact.username}
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-xs text-slate-500 tabular-nums">
+                      {activeContact.relationshipCategory} · {formatOnlineLabel(activeContact.onlineStatus)} ·{' '}
+                      {memories.length} memories · {activeContact.aiGuideCount || 0} AI Guide rules
+                    </div>
                   </div>
                 </div>
+
                 <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setGuideModalContact(activeContact)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-medium text-blue-800 hover:bg-blue-100 whitespace-nowrap"
+                  >
+                    <Bot className="h-3.5 w-3.5" />
+                    <span>AI Guide</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSalesModalContact(activeContact)}
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium whitespace-nowrap ${
+                      activeContact.salesModeEnabled
+                        ? 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <ShoppingBag className="h-3.5 w-3.5" />
+                    <span>Sales: {activeContact.salesModeEnabled ? 'ON' : 'OFF'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setHistoryModalContact(activeContact)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                  >
+                    <History className="h-3.5 w-3.5" />
+                    <span>View History</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handlePauseToggle(activeContact)}
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      activeContact.manualTakeover || !activeContact.automationAllowed
+                        ? 'bg-amber-100 text-amber-900 border border-amber-300'
+                        : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <Hand className="h-3.5 w-3.5" />
+                    <span>
+                      {activeContact.manualTakeover || !activeContact.automationAllowed
+                        ? 'Resume AI'
+                        : 'Pause AI'}
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Per-Contact Multi-Personality Controls: Normal vs Custom + Flirty Mode */}
+              <div className="border-t border-slate-100 pt-3.5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-medium text-slate-700">Personality Mode:</span>
+                    <div className="inline-flex items-center rounded-lg bg-slate-100 p-0.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleUpdateContact(activeContact, { personalityMode: 'normal' })
+                        }
+                        className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                          activeContact.personalityMode !== 'custom'
+                            ? 'bg-white text-slate-900 shadow-sm'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        Normal Mode
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleUpdateContact(activeContact, { personalityMode: 'custom' })
+                        }
+                        className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                          activeContact.personalityMode === 'custom'
+                            ? 'bg-white text-slate-900 shadow-sm'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        Custom Personality
+                      </button>
+                    </div>
+                  </div>
+
                   <button
                     type="button"
                     aria-pressed={activeContact.flirtyModeEnabled}
                     disabled={savingContactId === activeContact.id}
                     onClick={() =>
-                      handleUpdateContactFlirt(activeContact, {
+                      handleUpdateContact(activeContact, {
                         flirtyModeEnabled: !activeContact.flirtyModeEnabled,
                       })
                     }
@@ -553,43 +886,42 @@ export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = (
                     <span aria-hidden="true">❤️</span>
                     <span>Flirty Mode: {activeContact.flirtyModeEnabled ? 'ON' : 'OFF'}</span>
                   </button>
-
-                  <button
-                    type="button"
-                    onClick={handleToggleTakeover}
-                    className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                      activeContact.manualTakeover
-                        ? 'bg-amber-100 text-amber-900 border border-amber-300'
-                        : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-                    }`}
-                  >
-                    <Hand className="h-3.5 w-3.5" />
-                    <span>
-                      {activeContact.manualTakeover ? 'Release Manual Takeover' : 'Take Over Manually'}
-                    </span>
-                  </button>
                 </div>
-              </div>
 
-              {/* Per-Contact Flirty Mode & Timing Controls */}
-              <div className="border-t border-slate-100 pt-3.5 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 tabular-nums">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-semibold text-slate-900">
-                      {activeContact.flirtyModeEnabled
-                        ? `Flirty Mode Active (${activeFlirtIntensity}% · ${getFlirtTierLabel(activeFlirtIntensity)})`
-                        : 'Normal Mode Active (Sakshi Default)'}
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span>Last Updated: {formatFlirtUpdatedAt(activeContact.flirtUpdatedAt)}</span>
+                {activeContact.personalityMode === 'custom' && (
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <label htmlFor="custom-personality-input" className="sr-only">
+                      Custom personality instructions for {activeContact.displayName}
+                    </label>
+                    <input
+                      id="custom-personality-input"
+                      type="text"
+                      value={customPromptDraft}
+                      onChange={(e) => setCustomPromptDraft(e.target.value)}
+                      placeholder={`Custom personality style strictly for ${activeContact.displayName} (e.g. "Warm, calm mentor tone in Hinglish")...`}
+                      className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      disabled={savingContactId === activeContact.id}
+                      onClick={() =>
+                        handleUpdateContact(activeContact, {
+                          personalityMode: 'custom',
+                          customPersonalityPrompt: customPromptDraft.trim(),
+                        })
+                      }
+                      className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 whitespace-nowrap"
+                    >
+                      Save Custom Persona
+                    </button>
                   </div>
-                </div>
+                )}
 
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-12 sm:items-end">
                   <div className="sm:col-span-7 space-y-1.5">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                       <label htmlFor="active-flirt-intensity" className="font-medium text-slate-700">
-                        Manual Flirt Intensity
+                        Flirt Intensity ({formatFlirtUpdatedAt(activeContact.flirtUpdatedAt)})
                       </label>
                       <span className="font-mono font-semibold text-slate-900 tabular-nums">
                         {activeFlirtIntensity}% · {getFlirtTierLabel(activeFlirtIntensity)}
@@ -611,19 +943,19 @@ export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = (
                       onMouseUp={(e) => {
                         const val = Number((e.target as HTMLInputElement).value);
                         if (val !== activeContact.flirtIntensity) {
-                          handleUpdateContactFlirt(activeContact, { flirtIntensity: val });
+                          handleUpdateContact(activeContact, { flirtIntensity: val });
                         }
                       }}
                       onTouchEnd={(e) => {
                         const val = Number((e.target as HTMLInputElement).value);
                         if (val !== activeContact.flirtIntensity) {
-                          handleUpdateContactFlirt(activeContact, { flirtIntensity: val });
+                          handleUpdateContact(activeContact, { flirtIntensity: val });
                         }
                       }}
                       onKeyUp={(e) => {
                         const val = Number((e.target as HTMLInputElement).value);
                         if (val !== activeContact.flirtIntensity) {
-                          handleUpdateContactFlirt(activeContact, { flirtIntensity: val });
+                          handleUpdateContact(activeContact, { flirtIntensity: val });
                         }
                       }}
                       className="w-full accent-rose-600 cursor-pointer"
@@ -635,7 +967,7 @@ export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = (
                           type="button"
                           onClick={() => {
                             setIntensityDrafts((prev) => ({ ...prev, [activeContact.id]: preset }));
-                            handleUpdateContactFlirt(activeContact, { flirtIntensity: preset });
+                            handleUpdateContact(activeContact, { flirtIntensity: preset });
                           }}
                           className={`rounded-md border px-2 py-1 text-xs font-mono tabular-nums transition-colors ${
                             activeFlirtIntensity === preset
@@ -671,7 +1003,7 @@ export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = (
                         type="button"
                         disabled={savingContactId === activeContact.id}
                         onClick={() =>
-                          handleUpdateContactFlirt(activeContact, {
+                          handleUpdateContact(activeContact, {
                             flirtResponseDelaySeconds: Math.max(15, Math.round(delayDraft || 15)),
                           })
                         }
@@ -686,7 +1018,7 @@ export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = (
             </div>
 
             {/* Messages Timeline */}
-            <div className="flex-1 space-y-3 p-5 max-h-[400px] overflow-y-auto bg-slate-50/50">
+            <div className="flex-1 space-y-3 p-5 max-h-[420px] overflow-y-auto bg-slate-50/50">
               {messages.length === 0 ? (
                 <p className="py-10 text-center text-xs text-slate-500">
                   No messages logged in this thread yet. Test the Decision Engine below or connect your Telegram account.
@@ -731,6 +1063,12 @@ export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = (
                             <>
                               <span aria-hidden="true">·</span>
                               <span className="font-semibold text-amber-800">Awaiting Approval</span>
+                            </>
+                          )}
+                          {msg.processingStatus === 'failed' && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-semibold text-red-700">Failed Reply</span>
                             </>
                           )}
                         </div>
@@ -917,6 +1255,31 @@ export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = (
           </section>
         )}
       </div>
+
+      {/* Modals for Isolated Per-User AI Guide, Sales Mode & Permanent History */}
+      {guideModalContact && (
+        <ContactAiGuideModal
+          contact={contacts.find((c) => c.id === guideModalContact.id) || guideModalContact}
+          onClose={() => setGuideModalContact(null)}
+          onUpdated={onRefreshAll}
+        />
+      )}
+
+      {salesModalContact && (
+        <ContactSalesModal
+          contact={contacts.find((c) => c.id === salesModalContact.id) || salesModalContact}
+          onClose={() => setSalesModalContact(null)}
+          onSaved={onRefreshAll}
+        />
+      )}
+
+      {historyModalContact && (
+        <ContactHistoryModal
+          contact={contacts.find((c) => c.id === historyModalContact.id) || historyModalContact}
+          assistantName={assistantName}
+          onClose={() => setHistoryModalContact(null)}
+        />
+      )}
     </div>
   );
 };

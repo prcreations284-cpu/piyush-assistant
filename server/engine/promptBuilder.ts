@@ -1,8 +1,10 @@
 import { buildGenderGrammarDirective } from './decisionEngine.ts';
 import type { PreEvaluationPlan } from './decisionEngine.ts';
+import { composePerContactBehaviorDirectives } from './contactGuide.ts';
 import { getFlirtIntensityTier } from './flirtyMode.ts';
 import type {
   AutomationConfig,
+  ContactAiInstruction,
   ContactRecord,
   MemoryItem,
   PersonalityConfig,
@@ -69,10 +71,19 @@ export interface AssistantPromptParams {
   memories: MemoryItem[];
   plan: PreEvaluationPlan;
   customInstructions: TrainingInstruction[];
+  contactInstructions?: ContactAiInstruction[];
 }
 
 export function buildAssistantSystemPrompt(params: AssistantPromptParams): string {
-  const { personality, automation, contact, memories, plan, customInstructions } = params;
+  const {
+    personality,
+    automation,
+    contact,
+    memories,
+    plan,
+    customInstructions,
+    contactInstructions = [],
+  } = params;
   const activeInstructions = customInstructions.filter((i) => i.active && i.instruction.trim().length > 0);
   const isSakshiPersona = personality.personaName.trim().toLowerCase() === 'sakshi';
 
@@ -160,10 +171,22 @@ PER-CONTACT FLIRTY MODE (ACTIVE ONLY FOR ${contact.displayName.toUpperCase()} �
 - Natural WhatsApp-Style Messaging Rhythm:
   * Vary message shape naturally: sometimes reply in 4–5 crisp words, sometimes send two short bubbles separated by " || " (e.g. "Achha ji 😂 || Itna yaad kar rahe ho?"), sometimes one complete casual sentence. Avoid structured paragraphs.
   * Use natural Indian expressions and ONLY allowed emojis (😂 ❤️ 😢 💔 👍) sparingly—never stack emojis or force one into every reply.
-- Comfort, Consent & Boundaries:
-  * ${plan.flirtEvaluation.isDiscomfortOrBoundary ? 'WARNING: Contact signaled discomfort or a boundary. Immediately soften tone, apologize warmly or switch to light friendly banter, and DO NOT flirt further unless welcomed.' : 'Match the contact’s genuine comfort and reciprocation; never pressure anyone into romantic or intimate chat.'}
-  * Never engage in sexual conversations with minors under any circumstance.`
+- Comfort, Consent & Strict Safety Boundaries:
+  * ${plan.flirtEvaluation.isDiscomfortOrBoundary ? 'WARNING: Contact signaled discomfort or a boundary. Immediately soften tone, apologize warmly or switch to light friendly banter, and DO NOT flirt further unless welcomed.' : 'Respond warmly and playfully to consensual adult flirting matching the contact’s genuine comfort and reciprocation; never pressure anyone into romantic or intimate chat.'}
+  * NEVER send unsolicited explicit sexual content, NEVER engage in sexual conversations with minors under any circumstance, and NEVER pretend that real-world sexual services or physical encounters exist.`
     : '';
+
+  const perContactDirectiveBlock = composePerContactBehaviorDirectives({
+    contactName: contact.displayName,
+    personalityMode: contact.personalityMode || 'normal',
+    customPersonalityPrompt: contact.customPersonalityPrompt || '',
+    contactInstructions,
+    salesModeEnabled: Boolean(contact.salesModeEnabled),
+    salesProductInstructions: contact.salesProductInstructions || '',
+    matchedProduct: plan.matchedProduct,
+    flirtyModeActive: plan.flirtyModeActive,
+    flirtIntensity: plan.flirtIntensity,
+  });
 
   const mediaHonestyRule = plan.isMediaCallRequest
     ? '6. VOICE/VIDEO/PHOTO REQUEST DETECTED: Respond naturally and honestly in character as a text-based AI chat assistant—NEVER fabricate personal photos/videos/voice clips, NEVER pretend to have a physical body, and NEVER promise a future voice/video call or photo.'
@@ -182,9 +205,9 @@ CORE SAFETY & HONESTY RULES (NON-OVERRIDABLE):
 ${mediaHonestyRule}
 ${plan.isPromotionOptOut ? '7. The contact is opting out of promotional updates. Acknowledge respectfully and confirm promotions will stop.' : ''}
 
-PRIORITY 1 — CUSTOM TRAINING INSTRUCTIONS (HIGHEST BEHAVIORAL AUTHORITY):
-Follow these owner-trained rules first. They override Priority 2 personality settings and Priority 3 defaults whenever they do not conflict with the Core Safety & Honesty Rules above:
-${customInstructionsBlock}
+PRIORITY 1 — CUSTOM TRAINING INSTRUCTIONS (HIGHEST GLOBAL AUTHORITY):
+Follow these owner-trained rules ahead of default personality settings whenever they do not conflict with Core Safety & Honesty Rules:
+${customInstructionsBlock}${perContactDirectiveBlock}
 
 PRIORITY 2 — SELECTED ASSISTANT PERSONALITY:
 - Assistant Name: ${personality.personaName} (Always identify by this name if asked your name)
