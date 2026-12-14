@@ -24,6 +24,7 @@ export const ProductsPromotionsView: React.FC = () => {
   const [history, setHistory] = React.useState<PromotionHistoryItem[]>([]);
   const [brokenImages, setBrokenImages] = React.useState<Record<string, boolean>>({});
   const [savedNotice, setSavedNotice] = React.useState(false);
+  const [error, setError] = React.useState<string | null>(null);
 
   const [showAdd, setShowAdd] = React.useState(false);
   const [newProd, setNewProd] = React.useState({
@@ -45,38 +46,63 @@ export const ProductsPromotionsView: React.FC = () => {
   }, []);
 
   React.useEffect(() => {
-    loadData().catch(() => {});
+    loadData().catch((err) => setError((err as Error).message));
   }, [loadData]);
 
   const handleAddProduct = async (e: React.FormEvent) => {
     e.preventDefault();
-    await api.addProduct(newProd);
-    setNewProd({
-      name: '',
-      price: '',
-      description: '',
-      purchaseLink: '',
-      promotionalOffer: '',
-      targetAudience: '',
-      features: '',
-      faqs: '',
-    });
-    setShowAdd(false);
-    await loadData();
+    setError(null);
+    try {
+      await api.addProduct(newProd);
+      setNewProd({
+        name: '',
+        price: '',
+        description: '',
+        purchaseLink: '',
+        promotionalOffer: '',
+        targetAudience: '',
+        features: '',
+        faqs: '',
+      });
+      setShowAdd(false);
+      await loadData();
+    } catch (err) {
+      setError((err as Error).message);
+    }
   };
 
   const handleToggleProductActive = async (prod: ProductItem) => {
-    await api.updateProduct(prod.id, { ...prod, active: !prod.active });
-    await loadData();
+    setError(null);
+    try {
+      await api.updateProduct(prod.id, { ...prod, active: !prod.active });
+      await loadData();
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  };
+
+  const handleDeleteProduct = async (prodId: string) => {
+    setError(null);
+    try {
+      await api.deleteProduct(prodId);
+      await loadData();
+    } catch (err) {
+      setError((err as Error).message);
+    }
   };
 
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!settings) return;
-    const updated = await api.updatePromotionSettings(settings);
-    setSettings(updated);
-    setSavedNotice(true);
-    setTimeout(() => setSavedNotice(false), 2500);
+    setError(null);
+    try {
+      const updated = await api.updatePromotionSettings(settings);
+      setSettings(updated);
+      setSavedNotice(true);
+      setTimeout(() => setSavedNotice(false), 2500);
+    } catch (err) {
+      setError((err as Error).message);
+    }
   };
 
   const toggleEligibleCategory = (cat: RelationshipCategory) => {
@@ -90,6 +116,21 @@ export const ProductsPromotionsView: React.FC = () => {
 
   return (
     <div className="space-y-6">
+      {error && (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-800"
+        >
+          <span>{error}</span>
+          <button
+            type="button"
+            onClick={() => setError(null)}
+            className="font-medium text-red-700 underline hover:text-red-900 shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
       {/* Product Catalog */}
       <section className="rounded-xl border border-slate-200 bg-white p-6 space-y-5 dark:border-slate-800 dark:bg-slate-900">
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 pb-4 dark:border-slate-800">
@@ -229,7 +270,7 @@ export const ProductsPromotionsView: React.FC = () => {
                   <button
                     type="button"
                     aria-label={`Delete ${prod.name}`}
-                    onClick={() => api.deleteProduct(prod.id).then(() => loadData())}
+                    onClick={() => handleDeleteProduct(prod.id)}
                     className="rounded-md p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40"
                   >
                     <Trash2 className="h-3.5 w-3.5" />

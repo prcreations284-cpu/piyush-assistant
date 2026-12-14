@@ -44,6 +44,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
   const [busyId, setBusyId] = React.useState<string | null>(null);
   const [syncing, setSyncing] = React.useState(false);
   const [syncNotice, setSyncNotice] = React.useState<string | null>(null);
+  const [actionError, setActionError] = React.useState<string | null>(null);
 
   const summary = pendingSummary || {
     pendingMessages: metrics.pendingApprovals,
@@ -54,8 +55,11 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
 
   const handleApprove = async (id: string, content: string) => {
     setBusyId(id);
+    setActionError(null);
     try {
       await onApprovePending(id, content);
+    } catch (err) {
+      setActionError((err as Error).message);
     } finally {
       setBusyId(null);
     }
@@ -63,8 +67,11 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
 
   const handleReject = async (id: string) => {
     setBusyId(id);
+    setActionError(null);
     try {
       await onRejectPending(id);
+    } catch (err) {
+      setActionError((err as Error).message);
     } finally {
       setBusyId(null);
     }
@@ -76,6 +83,8 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
     try {
       const msg = await onSyncAndProcess(retryFailed);
       setSyncNotice(msg);
+    } catch (err) {
+      setSyncNotice(`Sync note: ${(err as Error).message}`);
     } finally {
       setSyncing(false);
     }
@@ -83,6 +92,21 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
 
   return (
     <div className="space-y-6">
+      {actionError && (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-800"
+        >
+          <span>{actionError}</span>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            className="font-medium text-red-700 underline hover:text-red-900 shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
       {automation.emergencyStopped && (
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 rounded-xl border border-red-200 bg-red-50 px-5 py-4">
           <div className="flex items-start gap-3">

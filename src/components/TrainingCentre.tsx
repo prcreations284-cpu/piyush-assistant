@@ -88,19 +88,29 @@ export const TrainingCentre: React.FC<TrainingCentreProps> = ({ contacts }) => {
   };
 
   const handleApproveSuggestion = async (pair: { inputText: string; preferredReply: string }) => {
-    const updated = await api.addTraining({
-      exampleType: 'conversation_export',
-      inputText: pair.inputText,
-      preferredReply: pair.preferredReply,
-      scope: 'global',
-      scopeTarget: 'all',
-    });
-    setExamples(updated);
+    setError(null);
+    try {
+      const updated = await api.addTraining({
+        exampleType: 'conversation_export',
+        inputText: pair.inputText,
+        preferredReply: pair.preferredReply,
+        scope: 'global',
+        scopeTarget: 'all',
+      });
+      setExamples(updated);
+    } catch (err) {
+      setError((err as Error).message);
+    }
   };
 
   const handleDelete = async (id: string) => {
-    const updated = await api.deleteTraining(id);
-    setExamples(updated);
+    setError(null);
+    try {
+      const updated = await api.deleteTraining(id);
+      setExamples(updated);
+    } catch (err) {
+      setError((err as Error).message);
+    }
   };
 
   return (

@@ -1,18 +1,15 @@
 import React from 'react';
-import { Lock, LogOut, Menu, Play, ShieldCheck, Wifi, WifiOff } from 'lucide-react';
-import type { AutomationConfig, NavSection, PortalAuthStatus, TelegramAccountStatus } from '../types';
+import { Menu, Play, ShieldCheck, Wifi, WifiOff } from 'lucide-react';
+import type { AutomationConfig, NavSection, TelegramAccountStatus } from '../types';
 
 interface TopBarProps {
   activeSection: NavSection;
   assistantName: string;
   telegram: TelegramAccountStatus;
   automation: AutomationConfig;
-  authStatus: PortalAuthStatus;
   onOpenMobileNav: () => void;
   onResumeAutomation: () => void;
   onNavigateTelegram: () => void;
-  onOpenPortalLock: () => void;
-  onLogoutPortal: () => void;
 }
 
 const SECTION_TITLES: Record<NavSection, string> = {
@@ -32,12 +29,9 @@ export const TopBar: React.FC<TopBarProps> = ({
   assistantName,
   telegram,
   automation,
-  authStatus,
   onOpenMobileNav,
   onResumeAutomation,
   onNavigateTelegram,
-  onOpenPortalLock,
-  onLogoutPortal,
 }) => {
   return (
     <header className="flex h-16 shrink-0 items-center justify-between gap-6 border-b border-slate-200 bg-white px-4 sm:px-6">
@@ -78,27 +72,6 @@ export const TopBar: React.FC<TopBarProps> = ({
             {automation.emergencyStopped ? 'Emergency Stop' : `${automation.operatingMode} Mode`}
           </span>
         </div>
-
-        <button
-          type="button"
-          onClick={onOpenPortalLock}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
-        >
-          <Lock className="h-3.5 w-3.5" />
-          <span>{authStatus.authEnabled ? 'Portal Lock' : 'Set Password'}</span>
-        </button>
-
-        {authStatus.authEnabled && (
-          <button
-            type="button"
-            onClick={onLogoutPortal}
-            aria-label="Log out of portal"
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
-          >
-            <LogOut className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Log Out</span>
-          </button>
-        )}
 
         {automation.emergencyStopped ? (
           <button

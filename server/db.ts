@@ -494,13 +494,9 @@ function seedInitialData(): void {
   } catch {
     // Index already exists
   }
-  const bootstrapPasscode = (process.env.ADMIN_BOOTSTRAP_PASSCODE || '').trim();
-  if (bootstrapPasscode) {
-    const authCount = db.prepare('SELECT COUNT(*) as count FROM portal_auth').get() as { count: number };
-    if (authCount.count === 0) {
-      setupOrUpdatePortalPassword('owner', bootstrapPasscode);
-    }
-  }
+  // Open portal access: ensure no stale login locks persist in SQLite while preserving all conversation, AI Guide, and session data
+  db.prepare('DELETE FROM portal_auth').run();
+  db.prepare('DELETE FROM portal_sessions').run();
   const envDefaultModel = (process.env.NVIDIA_MODEL || '').trim() || 'meta/llama-3.1-8b-instruct';
   const envDefaultBaseUrl = (process.env.NVIDIA_BASE_URL || '').trim() || 'https://integrate.api.nvidia.com/v1';
 
@@ -1296,7 +1292,7 @@ export function listTrainingChatMessages(): TrainingChatMessage[] {
     id: String(row.id),
     role: row.role as TrainingChatMessage['role'],
     content: String(row.content),
-    extractedInstructionIds: JSON.parse(String(row.extracted_instruction_ids || '[]')) as string[],
+    extractedInstructionIds: safeJsonArray<string>(row.extracted_instruction_ids, []),
     createdAt: String(row.created_at),
   }));
 }
@@ -1678,22 +1674,11 @@ export function revokePortalSession(rawToken: string | null | undefined): void {
   db.prepare('DELETE FROM portal_sessions WHERE token_hash = ?').run(tokenHash);
 }
 
-export function getPortalAuthStatus(rawToken?: string | null): PortalAuthStatus {
-  const row = db.prepare('SELECT username FROM portal_auth WHERE id = 1').get() as
-    | { username: string }
-    | undefined;
-  if (!row) {
-    return {
-      authEnabled: false,
-      authenticated: true,
-      username: null,
-    };
-  }
-  const session = verifyPortalSessionToken(rawToken);
+export function getPortalAuthStatus(_rawToken?: string | null): PortalAuthStatus {
   return {
-    authEnabled: true,
-    authenticated: session.valid,
-    username: session.valid ? session.username : row.username,
+    authEnabled: false,
+    authenticated: true,
+    username: null,
   };
 }
 

@@ -83,6 +83,7 @@ class MtprotoService {
   private lastKeepaliveAt = 0;
   private lastDialogSyncAt = 0;
   private floodWaitUntilMs = 0;
+  private attachedClients = new WeakSet<TelegramClient>();
 
   public registerIncomingHandler(handler: IncomingMessageHandler): void {
     this.onIncomingHandler = handler;
@@ -505,6 +506,10 @@ class MtprotoService {
       try {
         const stored = this.readStoredSession();
         if (!stored) return false;
+        if (stored.manualDisconnected) {
+          this.manualDisconnect = true;
+          return false;
+        }
 
         if (this.client) {
           try {
@@ -515,6 +520,8 @@ class MtprotoService {
               this.authStep = 'connected';
               this.lastError = null;
               this.lastKeepaliveAt = Date.now();
+              this.attachEventListener(this.client);
+              this.startWatchdog();
               this.triggerSyncAndPendingSweep();
               return true;
             }
@@ -567,11 +574,16 @@ class MtprotoService {
       | Record<string, unknown>
       | undefined;
     const hasSession = Boolean(row?.session_string_enc && String(row.session_string_enc).length > 0);
+    const dbManualDisconnected = Boolean(row?.manual_disconnected);
+    if (dbManualDisconnected) {
+      this.manualDisconnect = true;
+    }
     const liveConnected = Boolean(this.client?.connected && this.authStep === 'connected');
 
     if (
       hasSession &&
       !this.manualDisconnect &&
+      !dbManualDisconnected &&
       !liveConnected &&
       this.authStep !== 'awaiting_code' &&
       this.authStep !== 'awaiting_password'
@@ -594,6 +606,8 @@ class MtprotoService {
   }
 
   private attachEventListener(client: TelegramClient): void {
+    if (this.attachedClients.has(client)) return;
+    this.attachedClients.add(client);
     client.addEventHandler(async (event: NewMessageEvent) => {
       try {
         if (!event.isPrivate || event.message.out) return;

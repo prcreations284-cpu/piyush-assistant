@@ -28,19 +28,9 @@ import {
 } from './staticFallback';
 
 let staticPreviewMode = false;
-let portalSessionToken: string | null = null;
-let onUnauthorizedCallback: (() => void) | null = null;
 
 export function isStaticPreviewMode(): boolean {
   return staticPreviewMode;
-}
-
-export function setPortalSessionToken(token: string | null): void {
-  portalSessionToken = token;
-}
-
-export function setUnauthorizedHandler(handler: (() => void) | null): void {
-  onUnauthorizedCallback = handler;
 }
 
 function getDefaultGuideGreeting(contactName: string): ContactAiGuideMessage {
@@ -54,14 +44,19 @@ function getDefaultGuideGreeting(contactName: string): ContactAiGuideMessage {
   };
 }
 
+function requireFallbackContact(contacts: ContactRecord[], contactId: string): ContactRecord {
+  const contact = contacts.find((c) => c.id === contactId) || contacts[0];
+  if (!contact) {
+    throw new Error('Contact not found.');
+  }
+  return contact;
+}
+
 async function request<T>(url: string, options?: RequestInit, fallback?: () => T): Promise<T> {
   if (staticPreviewMode && fallback) {
     return fallback();
   }
   const headers = new Headers(options?.headers || undefined);
-  if (portalSessionToken && !headers.has('Authorization')) {
-    headers.set('Authorization', `Bearer ${portalSessionToken}`);
-  }
   const res = await fetch(url, {
     ...options,
     headers,
@@ -83,13 +78,6 @@ async function request<T>(url: string, options?: RequestInit, fallback?: () => T
     throw new Error(`Invalid JSON response from ${url} (${res.status}).`);
   });
 
-  if (res.status === 401 && !url.startsWith('/api/auth/login')) {
-    portalSessionToken = null;
-    if (onUnauthorizedCallback) {
-      onUnauthorizedCallback();
-    }
-  }
-
   if (!res.ok) {
     throw new Error((data as { error?: string }).error || `Request failed (${res.status})`);
   }
@@ -97,53 +85,12 @@ async function request<T>(url: string, options?: RequestInit, fallback?: () => T
 }
 
 export const api = {
-  // Portal Authentication (logout keeps all SQLite history, AI Guides, and Telegram sessions intact)
   getAuthStatus: () =>
     request<PortalAuthStatus>('/api/auth/status', undefined, () => ({
       authEnabled: false,
       authenticated: true,
       username: null,
     })),
-
-  setupPortalAuth: async (username: string, password: string) => {
-    const res = await request<PortalAuthStatus & { token?: string }>(
-      '/api/auth/setup',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username, password }),
-      },
-      () => {
-        throw new Error('Portal authentication requires the Node.js server (npm start).');
-      }
-    );
-    if (res.token) setPortalSessionToken(res.token);
-    return res;
-  },
-
-  loginPortal: async (username: string, password: string) => {
-    const res = await request<PortalAuthStatus & { token?: string }>(
-      '/api/auth/login',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username, password }),
-      },
-      () => ({ authEnabled: false, authenticated: true, username: null })
-    );
-    if (res.token) setPortalSessionToken(res.token);
-    return res;
-  },
-
-  logoutPortal: async () => {
-    const res = await request<PortalAuthStatus>('/api/auth/logout', { method: 'POST' }, () => ({
-      authEnabled: false,
-      authenticated: true,
-      username: null,
-    }));
-    setPortalSessionToken(null);
-    return res;
-  },
 
   getDashboard: async () => {
     const data = await request<DashboardPayload>('/api/dashboard', undefined, () => buildStaticDashboard());
@@ -624,7 +571,9 @@ export const api = {
             : c
         );
         saveStaticStore(s);
-        return s.contacts.find((c) => c.id === id)!;
+        const updated = s.contacts.find((c) => c.id === id);
+        if (!updated) throw new Error('Contact not found.');
+        return updated;
       }
     ),
 
@@ -636,7 +585,7 @@ export const api = {
       chatMessages: ContactAiGuideMessage[];
     }>(`/api/contacts/${contactId}/guide`, undefined, () => {
       const s = loadStaticStore();
-      const contact = s.contacts.find((c) => c.id === contactId) || s.contacts[0];
+      const contact = requireFallbackContact(s.contacts, contactId);
       const instructions = (s.contactAiInstructions || []).filter((i) => i.contactId === contact.id);
       let chatMessages = (s.contactAiGuideMessages || []).filter((m) => m.contactId === contact.id);
       if (chatMessages.length === 0) {
@@ -660,7 +609,7 @@ export const api = {
       },
       () => {
         const s = loadStaticStore();
-        const contact = s.contacts.find((c) => c.id === contactId) || s.contacts[0];
+        const contact = requireFallbackContact(s.contacts, contactId);
         const now = new Date().toISOString();
         const instrId = `cgi-${Date.now()}`;
         const newInstr: ContactAiInstruction = {
@@ -723,7 +672,7 @@ export const api = {
       },
       () => {
         const s = loadStaticStore();
-        const contact = s.contacts.find((c) => c.id === contactId) || s.contacts[0];
+        const contact = requireFallbackContact(s.contacts, contactId);
         const now = new Date().toISOString();
         s.contactAiInstructions = [
           {
@@ -760,7 +709,7 @@ export const api = {
       },
       () => {
         const s = loadStaticStore();
-        const contact = s.contacts.find((c) => c.id === contactId) || s.contacts[0];
+        const contact = requireFallbackContact(s.contacts, contactId);
         s.contactAiInstructions = (s.contactAiInstructions || []).map((i) =>
           i.id === instructionId && i.contactId === contact.id
             ? { ...i, ...patch, updatedAt: new Date().toISOString() }
@@ -780,7 +729,7 @@ export const api = {
       { method: 'DELETE' },
       () => {
         const s = loadStaticStore();
-        const contact = s.contacts.find((c) => c.id === contactId) || s.contacts[0];
+        const contact = requireFallbackContact(s.contacts, contactId);
         s.contactAiInstructions = (s.contactAiInstructions || []).filter(
           (i) => !(i.id === instructionId && i.contactId === contact.id)
         );
@@ -809,7 +758,7 @@ export const api = {
       },
       () => {
         const s = loadStaticStore();
-        const contact = s.contacts.find((c) => c.id === contactId) || s.contacts[0];
+        const contact = requireFallbackContact(s.contacts, contactId);
         if (options?.clearInstructions !== false) {
           s.contactAiInstructions = (s.contactAiInstructions || []).filter(
             (i) => i.contactId !== contact.id
@@ -837,7 +786,7 @@ export const api = {
       memories: MemoryItem[];
     }>(`/api/contacts/${contactId}/history`, undefined, () => {
       const s = loadStaticStore();
-      const contact = s.contacts.find((c) => c.id === contactId) || s.contacts[0];
+      const contact = requireFallbackContact(s.contacts, contactId);
       return {
         contact,
         messages: s.messages.filter((m) => m.contactId === contact.id),
@@ -1056,7 +1005,7 @@ export const api = {
       instructions?: ContactAiInstruction[];
     }>(`/api/conversations/${contactId}${markRead ? '?markRead=1' : ''}`, undefined, () => {
       const s = loadStaticStore();
-      const contact = s.contacts.find((c) => c.id === contactId) || s.contacts[0];
+      const contact = requireFallbackContact(s.contacts, contactId);
       if (markRead) {
         s.contacts = s.contacts.map((c) => (c.id === contact.id ? { ...c, unreadCount: 0 } : c));
         s.messages = s.messages.map((m) =>
@@ -1083,7 +1032,8 @@ export const api = {
           m.contactId === contactId ? { ...m, readStatus: 'read' } : m
         );
         saveStaticStore(s);
-        return { contact: s.contacts.find((c) => c.id === contactId)! };
+        const contact = requireFallbackContact(s.contacts, contactId);
+        return { contact };
       }
     ),
 

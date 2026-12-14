@@ -51,13 +51,10 @@ import {
   resetTrainingInstructions,
   restoreDefaultAssistantName,
   revokePortalSession,
-  setupOrUpdatePortalPassword,
   updateAutomationConfig,
   updateContactAiInstruction,
   updatePersonalityConfig,
   updateTrainingInstruction,
-  verifyPortalLogin,
-  verifyPortalSessionToken,
 } from './server/db.ts';
 import { evaluateDecisionContext } from './server/engine/decisionEngine.ts';
 import {
@@ -135,23 +132,7 @@ app.use('/api', (req: Request, res: Response, next: NextFunction) => {
   return next();
 });
 
-// Portal Auth Gate (active only when portal password/ADMIN_BOOTSTRAP_PASSCODE is configured)
-app.use('/api', (req: Request, res: Response, next: NextFunction) => {
-  if (
-    req.path === '/health' ||
-    req.path === '/auth/status' ||
-    req.path === '/auth/login' ||
-    req.path === '/auth/logout' ||
-    req.path === '/auth/setup'
-  ) {
-    return next();
-  }
-  const status = getPortalAuthStatus(extractPortalToken(req));
-  if (status.authEnabled && !status.authenticated) {
-    return res.status(401).json({ error: 'Portal authentication required. Please sign in.' });
-  }
-  return next();
-});
+// Open portal access: no API login gate required
 
 // Serve uploaded voice clips / avatars safely
 const uploadDir = getUploadDir();
@@ -791,67 +772,17 @@ mtprotoService.registerIncomingHandler(async (payload) => {
 
 // ======================== API ROUTES ========================
 
-// Portal Authentication Routes (logout preserves ALL SQLite history, AI Guides, and Telegram sessions)
-app.get('/api/auth/status', (req, res) => {
-  res.json(getPortalAuthStatus(extractPortalToken(req)));
+// Portal status route (open access, no startup login gate)
+app.get('/api/auth/status', (_req, res) => {
+  res.json(getPortalAuthStatus(null));
 });
 
-app.post('/api/auth/setup', (req, res) => {
-  const currentStatus = getPortalAuthStatus(extractPortalToken(req));
-  if (currentStatus.authEnabled && !currentStatus.authenticated) {
-    return res.status(401).json({ error: 'Sign in first before changing portal credentials.' });
-  }
-  const username = String(req.body?.username || 'owner').trim() || 'owner';
-  const password = String(req.body?.password || '').trim();
-  if (password.length < 4) {
-    return res.status(400).json({ error: 'Portal password must be at least 4 characters long.' });
-  }
-  setupOrUpdatePortalPassword(username, password);
-  const loginRes = verifyPortalLogin(username, password);
-  if (!loginRes.ok) {
-    return res.status(500).json({ error: 'Could not initialize portal session.' });
-  }
-  res.cookie(PORTAL_COOKIE_NAME, loginRes.token, {
-    httpOnly: true,
-    secure: true,
-    sameSite: 'none',
-    partitioned: true,
-    maxAge: 1000 * 60 * 60 * 24 * 14,
-  });
-  logActivity('security', 'info', `Portal authentication enabled for ${loginRes.username}.`);
-  res.json({
-    authEnabled: true,
-    authenticated: true,
-    username: loginRes.username,
-    token: loginRes.token,
-  });
+app.post('/api/auth/setup', (_req, res) => {
+  res.json(getPortalAuthStatus(null));
 });
 
-app.post('/api/auth/login', (req, res) => {
-  const status = getPortalAuthStatus(extractPortalToken(req));
-  if (!status.authEnabled) {
-    return res.json({ authEnabled: false, authenticated: true, username: null });
-  }
-  const username = String(req.body?.username || 'owner').trim();
-  const password = String(req.body?.password || '');
-  const result = verifyPortalLogin(username, password);
-  if (!result.ok) {
-    return res.status(401).json({ error: 'Invalid portal username or password.' });
-  }
-  res.cookie(PORTAL_COOKIE_NAME, result.token, {
-    httpOnly: true,
-    secure: true,
-    sameSite: 'none',
-    partitioned: true,
-    maxAge: 1000 * 60 * 60 * 24 * 14,
-  });
-  logActivity('security', 'info', `Portal user ${result.username} signed in.`);
-  res.json({
-    authEnabled: true,
-    authenticated: true,
-    username: result.username,
-    token: result.token,
-  });
+app.post('/api/auth/login', (_req, res) => {
+  res.json(getPortalAuthStatus(null));
 });
 
 app.post('/api/auth/logout', (req, res) => {
@@ -863,7 +794,6 @@ app.post('/api/auth/logout', (req, res) => {
     sameSite: 'none',
     partitioned: true,
   });
-  logActivity('security', 'info', 'Portal session logged out (all conversations, AI Guides, and Telegram sessions preserved).');
   res.json(getPortalAuthStatus(null));
 });
 
@@ -925,15 +855,26 @@ app.post('/api/pending/process', async (req, res) => {
 
 // Operating Mode & Emergency Stop Automation
 app.put('/api/automation', (req, res) => {
-  const updated = updateAutomationConfig(req.body);
-  logActivity(
-    'automation',
-    updated.emergencyStopped ? 'alert' : 'info',
-    updated.emergencyStopped
-      ? 'STOP AUTOMATION activated: all automated replies halted.'
-      : `Automation updated: Mode=${updated.operatingMode}, Model=${updated.activeAiModel}.`
-  );
-  res.json(updated);
+  try {
+    const patch = { ...(req.body || {}) };
+    if (patch.defaultDelaySeconds !== undefined) {
+      patch.defaultDelaySeconds = Math.max(0, Math.min(300, Number(patch.defaultDelaySeconds) || 0));
+    }
+    if (patch.maxRepliesPerHour !== undefined) {
+      patch.maxRepliesPerHour = Math.max(1, Math.min(500, Number(patch.maxRepliesPerHour) || 1));
+    }
+    const updated = updateAutomationConfig(patch);
+    logActivity(
+      'automation',
+      updated.emergencyStopped ? 'alert' : 'info',
+      updated.emergencyStopped
+        ? 'STOP AUTOMATION activated: all automated replies halted.'
+        : `Automation updated: Mode=${updated.operatingMode}, Model=${updated.activeAiModel}.`
+    );
+    res.json(updated);
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message });
+  }
 });
 
 app.post('/api/automation/stop', (_req, res) => {
@@ -1242,6 +1183,14 @@ app.post('/api/training/analyze', upload.single('screenshot'), async (req, res) 
     res.json(analysis);
   } catch (err) {
     res.status(502).json({ error: (err as Error).message });
+  } finally {
+    if (req.file?.path) {
+      try {
+        fs.unlinkSync(req.file.path);
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
   }
 });
 
@@ -1569,14 +1518,28 @@ app.post('/api/contacts/:id/memories', (req, res) => {
 });
 
 app.put('/api/memories/:id', (req, res) => {
-  const { content, memoryType } = req.body;
-  db.prepare('UPDATE memories SET content = ?, memory_type = ?, updated_at = ? WHERE id = ?').run(
-    String(content || '').trim(),
-    String(memoryType || 'personal_detail'),
-    new Date().toISOString(),
-    req.params.id
-  );
-  res.json({ ok: true });
+  try {
+    const existing = db.prepare('SELECT * FROM memories WHERE id = ?').get(req.params.id) as
+      | Record<string, unknown>
+      | undefined;
+    if (!existing) {
+      return res.status(404).json({ error: 'Memory item not found.' });
+    }
+    const cleanContent = String(req.body?.content ?? existing.content ?? '').trim();
+    if (!cleanContent) {
+      return res.status(400).json({ error: 'Memory content cannot be empty.' });
+    }
+    const nextType = String(req.body?.memoryType ?? existing.memory_type ?? 'personal_detail');
+    db.prepare('UPDATE memories SET content = ?, memory_type = ?, updated_at = ? WHERE id = ?').run(
+      cleanContent,
+      nextType,
+      new Date().toISOString(),
+      req.params.id
+    );
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message });
+  }
 });
 
 app.delete('/api/memories/:id', (req, res) => {
@@ -1686,28 +1649,43 @@ app.post('/api/products', (req, res) => {
 });
 
 app.put('/api/products/:id', (req, res) => {
-  const p = req.body;
-  db.prepare(`
-    UPDATE products SET
-      name = ?, description = ?, price = ?, website = ?, purchase_link = ?,
-      features = ?, benefits = ?, target_audience = ?, promotional_offer = ?,
-      faqs = ?, active = ?
-    WHERE id = ?
-  `).run(
-    p.name,
-    p.description,
-    p.price,
-    p.website,
-    p.purchaseLink,
-    p.features,
-    p.benefits,
-    p.targetAudience,
-    p.promotionalOffer,
-    p.faqs,
-    p.active ? 1 : 0,
-    req.params.id
-  );
-  res.json(listProducts());
+  try {
+    const existing = db.prepare('SELECT * FROM products WHERE id = ?').get(req.params.id) as
+      | Record<string, unknown>
+      | undefined;
+    if (!existing) {
+      return res.status(404).json({ error: 'Product not found.' });
+    }
+    const p = req.body || {};
+    const nextName = String(p.name ?? existing.name ?? '').trim();
+    const nextPrice = String(p.price ?? existing.price ?? '').trim();
+    if (!nextName || !nextPrice) {
+      return res.status(400).json({ error: 'Product name and price are required.' });
+    }
+    db.prepare(`
+      UPDATE products SET
+        name = ?, description = ?, price = ?, website = ?, purchase_link = ?,
+        features = ?, benefits = ?, target_audience = ?, promotional_offer = ?,
+        faqs = ?, active = ?
+      WHERE id = ?
+    `).run(
+      nextName,
+      String(p.description ?? existing.description ?? ''),
+      nextPrice,
+      String(p.website ?? existing.website ?? ''),
+      String(p.purchaseLink ?? existing.purchase_link ?? ''),
+      String(p.features ?? existing.features ?? ''),
+      String(p.benefits ?? existing.benefits ?? ''),
+      String(p.targetAudience ?? existing.target_audience ?? ''),
+      String(p.promotionalOffer ?? existing.promotional_offer ?? ''),
+      String(p.faqs ?? existing.faqs ?? ''),
+      p.active !== undefined ? (p.active ? 1 : 0) : existing.active ? 1 : 0,
+      req.params.id
+    );
+    res.json(listProducts());
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message });
+  }
 });
 
 app.delete('/api/products/:id', (req, res) => {
@@ -1716,25 +1694,29 @@ app.delete('/api/products/:id', (req, res) => {
 });
 
 app.put('/api/promotions/settings', (req, res) => {
-  const s = req.body;
-  const now = new Date().toISOString();
-  db.prepare(`
-    UPDATE weekly_promotion_settings SET
-      enabled = ?, frequency = ?, preferred_day = ?, preferred_time = ?,
-      selected_product_ids = ?, eligible_categories = ?, promotion_message_template = ?, updated_at = ?
-    WHERE id = 1
-  `).run(
-    s.enabled ? 1 : 0,
-    s.frequency || 'once_per_week',
-    s.preferredDay || 'Wednesday',
-    s.preferredTime || '11:00',
-    JSON.stringify(s.selectedProductIds || []),
-    JSON.stringify(s.eligibleCategories || []),
-    s.promotionMessageTemplate || '',
-    now
-  );
-  logActivity('promotion', 'info', `Weekly promotion settings updated (${s.frequency || 'once_per_week'}, ${s.preferredDay}).`);
-  res.json(getWeeklyPromotionSettings());
+  try {
+    const s = req.body || {};
+    const now = new Date().toISOString();
+    db.prepare(`
+      UPDATE weekly_promotion_settings SET
+        enabled = ?, frequency = ?, preferred_day = ?, preferred_time = ?,
+        selected_product_ids = ?, eligible_categories = ?, promotion_message_template = ?, updated_at = ?
+      WHERE id = 1
+    `).run(
+      s.enabled ? 1 : 0,
+      s.frequency || 'once_per_week',
+      s.preferredDay || 'Wednesday',
+      s.preferredTime || '11:00',
+      JSON.stringify(Array.isArray(s.selectedProductIds) ? s.selectedProductIds : []),
+      JSON.stringify(Array.isArray(s.eligibleCategories) ? s.eligibleCategories : []),
+      String(s.promotionMessageTemplate || ''),
+      now
+    );
+    logActivity('promotion', 'info', `Weekly promotion settings updated (${s.frequency || 'once_per_week'}, ${s.preferredDay || 'Wednesday'}).`);
+    res.json(getWeeklyPromotionSettings());
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message });
+  }
 });
 
 // Conversations, Manual Reply, Approval Queue & Live Pipeline Evaluation
@@ -1760,109 +1742,126 @@ app.post('/api/conversations/:contactId/mark-read', (req, res) => {
 });
 
 app.post('/api/conversations/:contactId/manual-reply', async (req, res) => {
-  const contact = getContactById(req.params.contactId);
-  if (!contact) return res.status(404).json({ error: 'Contact not found.' });
-  const content = String(req.body?.content || '').trim();
-  if (!content) return res.status(400).json({ error: 'Message content cannot be empty.' });
+  try {
+    const contact = getContactById(req.params.contactId);
+    if (!contact) return res.status(404).json({ error: 'Contact not found.' });
+    const content = String(req.body?.content || '').trim();
+    if (!content) return res.status(400).json({ error: 'Message content cannot be empty.' });
 
-  const now = new Date().toISOString();
-  const msgId = `msg-${crypto.randomUUID().slice(0, 8)}`;
-  let sentTgMsgId: number | null = null;
-  if (mtprotoService.getStatus().connected) {
-    const sendRes = await mtprotoService.sendMessage(contact.telegramUserId, content);
-    sentTgMsgId = sendRes.telegramMessageId;
+    const now = new Date().toISOString();
+    const msgId = `msg-${crypto.randomUUID().slice(0, 8)}`;
+    let sentTgMsgId: number | null = null;
+    if (mtprotoService.getStatus().connected) {
+      const sendRes = await mtprotoService.sendMessage(contact.telegramUserId, content);
+      if (!sendRes.sent) {
+        throw new Error('Telegram MTProto client is disconnected or could not deliver message.');
+      }
+      sentTgMsgId = sendRes.telegramMessageId;
+    }
+    db.prepare(`
+      INSERT INTO messages (
+        id, contact_id, sender, content, message_type, media_url, reply_to_message_id,
+        status, decision_action, decision_reason, detected_language, matched_voice_id,
+        matched_link_id, matched_product_id, telegram_message_id, read_status,
+        processing_status, processing_error, reply_attempts, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      msgId,
+      contact.id,
+      'owner',
+      content,
+      'text',
+      null,
+      null,
+      'sent',
+      'transfer_manual',
+      'Sent manually by account owner.',
+      null,
+      null,
+      null,
+      null,
+      sentTgMsgId,
+      'read',
+      'replied',
+      null,
+      0,
+      now
+    );
+    db.prepare("UPDATE messages SET processing_status = 'replied', read_status = 'read' WHERE contact_id = ? AND sender = 'contact' AND processing_status IN ('pending', 'failed', 'processing')").run(contact.id);
+    db.prepare('UPDATE contacts SET last_message_at = ?, last_message_preview = ?, unread_count = 0 WHERE id = ?').run(
+      now,
+      content.slice(0, 160),
+      contact.id
+    );
+    logActivity('telegram', 'info', `Owner sent manual reply to ${contact.displayName}.`, contact.id);
+    res.json(listMessages(contact.id));
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message });
   }
-  db.prepare(`
-    INSERT INTO messages (
-      id, contact_id, sender, content, message_type, media_url, reply_to_message_id,
-      status, decision_action, decision_reason, detected_language, matched_voice_id,
-      matched_link_id, matched_product_id, telegram_message_id, read_status,
-      processing_status, processing_error, reply_attempts, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    msgId,
-    contact.id,
-    'owner',
-    content,
-    'text',
-    null,
-    null,
-    'sent',
-    'transfer_manual',
-    'Sent manually by account owner.',
-    null,
-    null,
-    null,
-    null,
-    sentTgMsgId,
-    'read',
-    'replied',
-    null,
-    0,
-    now
-  );
-  db.prepare("UPDATE messages SET processing_status = 'replied', read_status = 'read' WHERE contact_id = ? AND sender = 'contact' AND processing_status IN ('pending', 'failed', 'processing')").run(contact.id);
-  db.prepare('UPDATE contacts SET last_message_at = ?, last_message_preview = ?, unread_count = 0 WHERE id = ?').run(
-    now,
-    content.slice(0, 160),
-    contact.id
-  );
-  logActivity('telegram', 'info', `Owner sent manual reply to ${contact.displayName}.`, contact.id);
-  res.json(listMessages(contact.id));
 });
 
 app.post('/api/messages/:id/approve', async (req, res) => {
-  const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
-  if (!row) return res.status(404).json({ error: 'Message not found.' });
+  try {
+    const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+    if (!row) return res.status(404).json({ error: 'Message not found.' });
 
-  const contact = getContactById(String(row.contact_id));
-  const editedContent = req.body?.editedContent ? String(req.body.editedContent).trim() : String(row.content);
-  const saveAsTraining = Boolean(req.body?.saveAsTraining);
-  const scope = req.body?.scope || 'contact';
+    const contact = getContactById(String(row.contact_id));
+    const editedContent = req.body?.editedContent ? String(req.body.editedContent).trim() : String(row.content);
+    if (!editedContent) {
+      return res.status(400).json({ error: 'Approved reply content cannot be empty.' });
+    }
+    const saveAsTraining = Boolean(req.body?.saveAsTraining);
+    const scope = req.body?.scope || 'contact';
 
-  let sentTgMsgId: number | null = null;
-  if (contact && mtprotoService.getStatus().connected) {
-    const sendRes = await mtprotoService.sendMessage(contact.telegramUserId, editedContent);
-    sentTgMsgId = sendRes.telegramMessageId;
-  }
+    let sentTgMsgId: number | null = null;
+    if (contact && mtprotoService.getStatus().connected) {
+      const sendRes = await mtprotoService.sendMessage(contact.telegramUserId, editedContent);
+      if (!sendRes.sent) {
+        throw new Error('Telegram MTProto client is disconnected or could not deliver message.');
+      }
+      sentTgMsgId = sendRes.telegramMessageId;
+    }
 
-  db.prepare("UPDATE messages SET content = ?, status = 'sent', processing_status = 'replied', telegram_message_id = COALESCE(?, telegram_message_id) WHERE id = ?").run(
-    editedContent,
-    sentTgMsgId,
-    req.params.id
-  );
-  if (contact) {
-    db.prepare("UPDATE messages SET processing_status = 'replied', read_status = 'read' WHERE contact_id = ? AND sender = 'contact' AND processing_status IN ('pending', 'failed', 'processing')").run(contact.id);
-    db.prepare('UPDATE contacts SET unread_count = 0, last_message_preview = ? WHERE id = ?').run(
-      editedContent.slice(0, 160),
-      contact.id
-    );
-  }
-
-  if (saveAsTraining && contact) {
-    const replyToId = row.reply_to_message_id ? String(row.reply_to_message_id) : null;
-    const promptRow = replyToId
-      ? (db.prepare('SELECT content FROM messages WHERE id = ?').get(replyToId) as { content: string } | undefined)
-      : undefined;
-    db.prepare(`
-      INSERT INTO training_examples (id, example_type, input_text, original_ai_reply, preferred_reply, scope, scope_target, approved, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      `tr-${crypto.randomUUID().slice(0, 8)}`,
-      'correction',
-      promptRow?.content || 'Incoming message',
-      String(row.content),
+    db.prepare("UPDATE messages SET content = ?, status = 'sent', processing_status = 'replied', telegram_message_id = COALESCE(?, telegram_message_id) WHERE id = ?").run(
       editedContent,
-      scope,
-      scope === 'contact' ? contact.id : scope === 'category' ? contact.relationshipCategory : 'all',
-      1,
-      new Date().toISOString()
+      sentTgMsgId,
+      req.params.id
     );
-    logActivity('training', 'info', `Saved corrected reply for ${contact.displayName} (scope: ${scope}).`, contact.id);
-  }
+    if (contact) {
+      db.prepare("UPDATE messages SET processing_status = 'replied', read_status = 'read' WHERE contact_id = ? AND sender = 'contact' AND processing_status IN ('pending', 'failed', 'processing')").run(contact.id);
+      db.prepare('UPDATE contacts SET unread_count = 0, last_message_preview = ? WHERE id = ?').run(
+        editedContent.slice(0, 160),
+        contact.id
+      );
+    }
 
-  logActivity('ai_decision', 'info', `Approved and sent reply to ${contact?.displayName || 'contact'}.`, contact?.id || null);
-  res.json({ ok: true });
+    if (saveAsTraining && contact) {
+      const replyToId = row.reply_to_message_id ? String(row.reply_to_message_id) : null;
+      const promptRow = replyToId
+        ? (db.prepare('SELECT content FROM messages WHERE id = ?').get(replyToId) as { content: string } | undefined)
+        : undefined;
+      db.prepare(`
+        INSERT INTO training_examples (id, example_type, input_text, original_ai_reply, preferred_reply, scope, scope_target, approved, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        `tr-${crypto.randomUUID().slice(0, 8)}`,
+        'correction',
+        promptRow?.content || 'Incoming message',
+        String(row.content),
+        editedContent,
+        scope,
+        scope === 'contact' ? contact.id : scope === 'category' ? contact.relationshipCategory : 'all',
+        1,
+        new Date().toISOString()
+      );
+      logActivity('training', 'info', `Saved corrected reply for ${contact.displayName} (scope: ${scope}).`, contact.id);
+    }
+
+    logActivity('ai_decision', 'info', `Approved and sent reply to ${contact?.displayName || 'contact'}.`, contact?.id || null);
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message });
+  }
 });
 
 app.post('/api/messages/:id/reject', (req, res) => {
@@ -1895,6 +1894,10 @@ app.get('/api/health', (_req, res) => {
 
 app.use('/api', (_req, res) => {
   res.status(404).json({ error: 'API endpoint not found.' });
+});
+
+app.use('/api', (err: Error, _req: Request, res: Response, _next: NextFunction) => {
+  res.status(400).json({ error: err.message || 'Invalid API request.' });
 });
 
 // Vite / Static Serving Setup
@@ -1947,7 +1950,16 @@ async function startServer() {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`Received ${signal}, shutting down gracefully...`);
+    const closeDbSafely = () => {
+      try {
+        db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+        db.close();
+      } catch {
+        // Ignore if already closed
+      }
+    };
     const forceTimer = setTimeout(() => {
+      closeDbSafely();
       process.exit(0);
     }, 5000);
     if (typeof forceTimer.unref === 'function') {
@@ -1958,6 +1970,7 @@ async function startServer() {
       .finally(() => {
         server.close(() => {
           clearTimeout(forceTimer);
+          closeDbSafely();
           process.exit(0);
         });
       });

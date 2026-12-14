@@ -269,10 +269,15 @@ export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = (
   const handleSendManual = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeContact || !manualText.trim()) return;
-    const updated = await api.sendManualReply(activeContact.id, manualText);
-    setMessages(updated);
-    setManualText('');
-    await onRefreshAll();
+    setContactActionError(null);
+    try {
+      const updated = await api.sendManualReply(activeContact.id, manualText);
+      setMessages(updated);
+      setManualText('');
+      await onRefreshAll();
+    } catch (err) {
+      setContactActionError((err as Error).message || 'Could not send manual reply.');
+    }
   };
 
   const handleSimulateIncoming = async (e: React.FormEvent) => {
@@ -310,25 +315,40 @@ export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = (
   };
 
   const handleApproveDraft = async (msg: MessageRecord) => {
-    const contentToSend = editingMsgId === msg.id ? editDraftText : msg.content;
-    const isEdited = editingMsgId === msg.id && editDraftText.trim() !== msg.content.trim();
-    await api.approveMessage(msg.id, contentToSend, isEdited && saveCorrection, correctionScope);
-    setEditingMsgId(null);
-    if (activeContact) await loadThread(activeContact.id);
-    await onRefreshAll();
+    setContactActionError(null);
+    try {
+      const contentToSend = editingMsgId === msg.id ? editDraftText : msg.content;
+      const isEdited = editingMsgId === msg.id && editDraftText.trim() !== msg.content.trim();
+      await api.approveMessage(msg.id, contentToSend, isEdited && saveCorrection, correctionScope);
+      setEditingMsgId(null);
+      if (activeContact) await loadThread(activeContact.id);
+      await onRefreshAll();
+    } catch (err) {
+      setContactActionError((err as Error).message || 'Could not approve draft.');
+    }
   };
 
   const handleRejectDraft = async (msgId: string) => {
-    await api.rejectMessage(msgId);
-    if (activeContact) await loadThread(activeContact.id);
-    await onRefreshAll();
+    setContactActionError(null);
+    try {
+      await api.rejectMessage(msgId);
+      if (activeContact) await loadThread(activeContact.id);
+      await onRefreshAll();
+    } catch (err) {
+      setContactActionError((err as Error).message || 'Could not reject draft.');
+    }
   };
 
   const handleSaveAutomationRules = async (e: React.FormEvent) => {
     e.preventDefault();
-    const updated = await api.updateAutomation(autoForm);
-    onAutomationChange(updated);
-    setShowRules(false);
+    setContactActionError(null);
+    try {
+      const updated = await api.updateAutomation(autoForm);
+      onAutomationChange(updated);
+      setShowRules(false);
+    } catch (err) {
+      setContactActionError((err as Error).message || 'Could not save automation settings.');
+    }
   };
 
   const handleSync = async (retryFailed = false) => {
@@ -340,6 +360,8 @@ export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = (
       if (activeContact) {
         await loadThread(activeContact.id);
       }
+    } catch (err) {
+      setSyncNotice(`Sync note: ${(err as Error).message}`);
     } finally {
       setSyncing(false);
     }
@@ -562,9 +584,16 @@ export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = (
       {contactActionError && (
         <div
           role="alert"
-          className="rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-800"
+          className="flex items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-800"
         >
-          {contactActionError}
+          <span>{contactActionError}</span>
+          <button
+            type="button"
+            onClick={() => setContactActionError(null)}
+            className="font-medium text-red-700 underline hover:text-red-900 shrink-0"
+          >
+            Dismiss
+          </button>
         </div>
       )}
 

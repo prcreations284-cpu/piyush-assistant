@@ -52,6 +52,7 @@ export const ContactsMemoryView: React.FC<ContactsMemoryViewProps> = ({
   const [newName, setNewName] = React.useState('');
   const [newUsername, setNewUsername] = React.useState('');
   const [newCategory, setNewCategory] = React.useState<RelationshipCategory>('New Contact');
+  const [error, setError] = React.useState<string | null>(null);
 
   const selectedContact = contacts.find((c) => c.id === selectedId) || contacts[0] || null;
 
@@ -63,7 +64,7 @@ export const ContactsMemoryView: React.FC<ContactsMemoryViewProps> = ({
 
   React.useEffect(() => {
     if (selectedContact) {
-      api.getMemories(selectedContact.id).then(setMemories).catch(() => {});
+      api.getMemories(selectedContact.id).then(setMemories).catch((err) => setError((err as Error).message));
     } else {
       setMemories([]);
     }
@@ -78,49 +79,90 @@ export const ContactsMemoryView: React.FC<ContactsMemoryViewProps> = ({
 
   const handleUpdateContact = async (patch: Partial<ContactRecord>) => {
     if (!selectedContact) return;
-    await api.updateContact(selectedContact.id, patch);
-    await onRefreshContacts();
+    setError(null);
+    try {
+      await api.updateContact(selectedContact.id, patch);
+      await onRefreshContacts();
+    } catch (err) {
+      setError((err as Error).message);
+    }
   };
 
   const handleAddContact = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newName.trim()) return;
-    await api.createContact({
-      displayName: newName,
-      username: newUsername,
-      relationshipCategory: newCategory,
-    });
-    setNewName('');
-    setNewUsername('');
-    setShowAddContact(false);
-    await onRefreshContacts();
+    setError(null);
+    try {
+      await api.createContact({
+        displayName: newName,
+        username: newUsername,
+        relationshipCategory: newCategory,
+      });
+      setNewName('');
+      setNewUsername('');
+      setShowAddContact(false);
+      await onRefreshContacts();
+    } catch (err) {
+      setError((err as Error).message);
+    }
   };
 
   const handleAddMemory = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedContact || !newMemContent.trim()) return;
-    const updated = await api.addMemory(selectedContact.id, newMemType, newMemContent);
-    setMemories(updated);
-    setNewMemContent('');
+    setError(null);
+    try {
+      const updated = await api.addMemory(selectedContact.id, newMemType, newMemContent);
+      setMemories(updated);
+      setNewMemContent('');
+    } catch (err) {
+      setError((err as Error).message);
+    }
   };
 
   const handleSaveMemoryEdit = async (memId: string) => {
     if (!selectedContact) return;
-    await api.updateMemory(memId, editingMemType, editingMemContent);
-    setEditingMemId(null);
-    const updated = await api.getMemories(selectedContact.id);
-    setMemories(updated);
+    setError(null);
+    try {
+      await api.updateMemory(memId, editingMemType, editingMemContent);
+      setEditingMemId(null);
+      const updated = await api.getMemories(selectedContact.id);
+      setMemories(updated);
+    } catch (err) {
+      setError((err as Error).message);
+    }
   };
 
   const handleDeleteMemory = async (memId: string) => {
     if (!selectedContact) return;
-    await api.deleteMemory(memId);
-    const updated = await api.getMemories(selectedContact.id);
-    setMemories(updated);
+    setError(null);
+    try {
+      await api.deleteMemory(memId);
+      const updated = await api.getMemories(selectedContact.id);
+      setMemories(updated);
+    } catch (err) {
+      setError((err as Error).message);
+    }
   };
 
   return (
-    <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+    <div className="space-y-4">
+      {error && (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-800"
+        >
+          <span>{error}</span>
+          <button
+            type="button"
+            onClick={() => setError(null)}
+            className="font-medium text-red-700 underline hover:text-red-900 shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
       {/* Contacts Directory */}
       <section className="rounded-xl border border-slate-200 bg-white lg:col-span-4 flex flex-col dark:border-slate-800 dark:bg-slate-900">
         <div className="border-b border-slate-200 p-4 space-y-3 dark:border-slate-800">
@@ -472,6 +514,7 @@ export const ContactsMemoryView: React.FC<ContactsMemoryViewProps> = ({
           </section>
         </div>
       )}
+      </div>
     </div>
   );
 };

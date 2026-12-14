@@ -43,45 +43,78 @@ export const VoiceAndLinksView: React.FC = () => {
   const [lUrl, setLUrl] = React.useState('');
   const [lDesc, setLDesc] = React.useState('');
   const [lKeywords, setLKeywords] = React.useState('');
+  const [error, setError] = React.useState<string | null>(null);
+  const audioInputRef = React.useRef<HTMLInputElement | null>(null);
 
   React.useEffect(() => {
-    api.getVoices().then(setVoices).catch(() => {});
-    api.getLinks().then(setLinks).catch(() => {});
+    api.getVoices().then(setVoices).catch((err) => setError((err as Error).message));
+    api.getLinks().then(setLinks).catch((err) => setError((err as Error).message));
   }, []);
 
   const handleUploadVoice = async (e: React.FormEvent) => {
     e.preventDefault();
-    const fd = new FormData();
-    fd.append('label', vLabel);
-    fd.append('category', vCategory);
-    fd.append('situationalTags', vTags);
-    fd.append('transcript', vTranscript);
-    fd.append('genderMatch', vGender);
-    fd.append('language', vLanguage);
-    if (vFile) fd.append('audio', vFile);
+    setError(null);
+    try {
+      const fd = new FormData();
+      fd.append('label', vLabel);
+      fd.append('category', vCategory);
+      fd.append('situationalTags', vTags);
+      fd.append('transcript', vTranscript);
+      fd.append('genderMatch', vGender);
+      fd.append('language', vLanguage);
+      if (vFile) fd.append('audio', vFile);
 
-    const updated = await api.uploadVoice(fd);
-    setVoices(updated);
-    setVLabel('');
-    setVTags('');
-    setVTranscript('');
-    setVFile(null);
+      const updated = await api.uploadVoice(fd);
+      setVoices(updated);
+      setVLabel('');
+      setVTags('');
+      setVTranscript('');
+      setVFile(null);
+      if (audioInputRef.current) audioInputRef.current.value = '';
+    } catch (err) {
+      setError((err as Error).message);
+    }
   };
 
   const handleAddLink = async (e: React.FormEvent) => {
     e.preventDefault();
-    const updated = await api.addLink({
-      title: lTitle,
-      category: lCategory,
-      url: lUrl,
-      description: lDesc,
-      triggerKeywords: lKeywords,
-    });
-    setLinks(updated);
-    setLTitle('');
-    setLUrl('');
-    setLDesc('');
-    setLKeywords('');
+    setError(null);
+    try {
+      const updated = await api.addLink({
+        title: lTitle,
+        category: lCategory,
+        url: lUrl,
+        description: lDesc,
+        triggerKeywords: lKeywords,
+      });
+      setLinks(updated);
+      setLTitle('');
+      setLUrl('');
+      setLDesc('');
+      setLKeywords('');
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  };
+
+  const handleDeleteVoice = async (id: string) => {
+    setError(null);
+    try {
+      const updated = await api.deleteVoice(id);
+      setVoices(updated);
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  };
+
+  const handleDeleteLink = async (id: string) => {
+    setError(null);
+    try {
+      const updated = await api.deleteLink(id);
+      setLinks(updated);
+    } catch (err) {
+      setError((err as Error).message);
+    }
   };
 
   const filteredVoices = voices.filter((v) => {
@@ -95,7 +128,23 @@ export const VoiceAndLinksView: React.FC = () => {
   });
 
   return (
-    <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
+    <div className="space-y-4">
+      {error && (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-800"
+        >
+          <span>{error}</span>
+          <button
+            type="button"
+            onClick={() => setError(null)}
+            className="font-medium text-red-700 underline hover:text-red-900 shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+      <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
       {/* Voice Library */}
       <section className="rounded-xl border border-slate-200 bg-white p-6 space-y-5 xl:col-span-6 dark:border-slate-800 dark:bg-slate-900">
         <div className="border-b border-slate-200 pb-4 dark:border-slate-800">
@@ -212,6 +261,7 @@ export const VoiceAndLinksView: React.FC = () => {
               Audio File (.ogg, .mp3, .wav, .m4a)
             </label>
             <input
+              ref={audioInputRef}
               id="v-file"
               type="file"
               accept="audio/*"
@@ -266,7 +316,7 @@ export const VoiceAndLinksView: React.FC = () => {
                 <button
                   type="button"
                   aria-label={`Delete voice clip ${clip.label}`}
-                  onClick={() => api.deleteVoice(clip.id).then(setVoices)}
+                  onClick={() => handleDeleteVoice(clip.id)}
                   className="rounded-md p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
@@ -410,7 +460,7 @@ export const VoiceAndLinksView: React.FC = () => {
               <button
                 type="button"
                 aria-label={`Delete link ${link.title}`}
-                onClick={() => api.deleteLink(link.id).then(setLinks)}
+                onClick={() => handleDeleteLink(link.id)}
                 className="rounded-md p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600 shrink-0 dark:hover:bg-red-950/40"
               >
                 <Trash2 className="h-3.5 w-3.5" />
@@ -419,6 +469,7 @@ export const VoiceAndLinksView: React.FC = () => {
           ))}
         </div>
       </section>
+      </div>
     </div>
   );
 };
