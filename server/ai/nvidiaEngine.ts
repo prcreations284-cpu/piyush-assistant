@@ -1,7 +1,8 @@
 import {
+  applyEmojiCadenceRule,
   buildAssistantSystemPrompt,
-  enforceStrictEmojiRule,
   parseTrainingChatFallback,
+  shouldAllowEmojiInNextReply,
 } from '../engine/promptBuilder.ts';
 import { parseContactGuideChatFallback } from '../engine/contactGuide.ts';
 import type { PreEvaluationPlan } from '../engine/decisionEngine.ts';
@@ -265,6 +266,11 @@ export async function generatePersonalAiReply(
           .join('\n')
       : 'No prior messages in thread.';
 
+  const emojiAllowedThisTurn = shouldAllowEmojiInNextReply(
+    recentMessages,
+    personality.emojiFrequency
+  );
+
   const systemInstruction = buildAssistantSystemPrompt({
     personality,
     automation,
@@ -273,6 +279,8 @@ export async function generatePersonalAiReply(
     plan,
     customInstructions: ctx.trainingInstructions || [],
     contactInstructions: ctx.contactInstructions || [],
+    recentMessages,
+    emojiAllowedThisTurn,
   });
 
   const prompt = `
@@ -306,7 +314,12 @@ Generate the exact replyText to send (or present for approval), and optionally e
           .replace(/<think>[\s\S]*/gi, '')
           .trim();
 
-  const replyText = enforceStrictEmojiRule(rawReplyText);
+  const cadencedReply = applyEmojiCadenceRule(
+    rawReplyText,
+    recentMessages,
+    personality.emojiFrequency
+  );
+  const replyText = cadencedReply || (rawReplyText ? 'Haan ji' : '');
 
   const extractedMemory =
     parsed && typeof parsed.extractedMemory === 'string' && parsed.extractedMemory.trim().length > 3
@@ -412,7 +425,14 @@ Return strict JSON only:
           : fallback.suggestedName;
 
       return {
-        assistantReply: enforceStrictEmojiRule(parsed.assistantReply.trim()),
+        assistantReply: applyEmojiCadenceRule(
+          parsed.assistantReply.trim(),
+          params.history.map((m) => ({
+            sender: m.role === 'assistant' ? 'ai' : 'contact',
+            content: m.content,
+          })),
+          params.personality.emojiFrequency
+        ),
         extractedInstructions:
           extractedInstructions.length > 0 ? extractedInstructions : fallback.extractedInstructions,
         suggestedName,
@@ -521,7 +541,14 @@ Return strict JSON only:
         .filter((item) => item.instruction.length >= 4);
 
       return {
-        assistantReply: enforceStrictEmojiRule(parsed.assistantReply.trim()),
+        assistantReply: applyEmojiCadenceRule(
+          parsed.assistantReply.trim(),
+          params.history.map((m) => ({
+            sender: m.role === 'assistant' ? 'ai' : 'contact',
+            content: m.content,
+          })),
+          params.personality.emojiFrequency
+        ),
         extractedInstructions:
           fallback.shouldClearInstructions
             ? []

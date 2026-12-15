@@ -132,7 +132,7 @@ export function parseContactGuideChatFallback(
       shouldEnableFlirtyMode,
       shouldDisableFlirtyMode,
       shouldClearInstructions: true,
-      assistantReply: `Theek hai, maine ${contactName} ke saare purane AI Guide instructions clear kar diye hain. Ab unke liye fresh instructions de sakte ho 👍`,
+      assistantReply: `Theek hai, maine ${contactName} ke saare purane AI Guide instructions clear kar diye hain. Ab unke liye fresh instructions de sakte ho.`,
     };
   }
 
@@ -152,7 +152,7 @@ export function parseContactGuideChatFallback(
       shouldEnableFlirtyMode,
       shouldDisableFlirtyMode,
       shouldClearInstructions: false,
-      assistantReply: `Haan samajh gayi! Maine sirf ${contactName} ke liye yeh instruction save kar liya hai: ${summary}${modeSuffix}. Kisi aur contact par iska asar nahi padega 👍`,
+      assistantReply: `Haan samajh gayi! Maine sirf ${contactName} ke liye yeh instruction save kar liya hai: ${summary}${modeSuffix}. Kisi aur contact par iska asar nahi padega.`,
     };
   }
 
@@ -164,7 +164,7 @@ export function parseContactGuideChatFallback(
       shouldEnableFlirtyMode,
       shouldDisableFlirtyMode,
       shouldClearInstructions: false,
-      assistantReply: `Done! ${contactName} ke liye ${modeNotes.join(' aur ')} update kar diya hai 👍`,
+      assistantReply: `Done! ${contactName} ke liye ${modeNotes.join(' aur ')} update kar diya hai.`,
     };
   }
 

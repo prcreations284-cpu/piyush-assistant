@@ -346,10 +346,13 @@ export const PersonalityStudio: React.FC<PersonalityStudioProps> = ({
                 }
                 className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
               >
-                <option value="none">None</option>
-                <option value="minimal">Minimal</option>
-                <option value="moderate">Moderate</option>
+                <option value="none">None (0 emojis)</option>
+                <option value="minimal">Minimal (1 / 10 msgs)</option>
+                <option value="moderate">Standard (1 / 10 msgs)</option>
               </select>
+              <p className="mt-1 text-[11px] text-slate-500">
+                Strict limit: at most 1 allowed emoji once every 10 outgoing messages.
+              </p>
             </div>
           </div>
         </section>

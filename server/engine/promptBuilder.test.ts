@@ -1,11 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  applyEmojiCadenceRule,
   buildAssistantSystemPrompt,
+  containsEmoji,
   DEFAULT_ASSISTANT_NAME,
   enforceStrictEmojiRule,
   getDefaultSakshiPersonality,
+  limitToSingleEmoji,
   parseTrainingChatFallback,
+  shouldAllowEmojiInNextReply,
+  stripAllEmojis,
 } from './promptBuilder.ts';
 import type { PreEvaluationPlan } from './decisionEngine.ts';
 import type { AutomationConfig, ContactRecord, TrainingInstruction } from '../types.ts';
@@ -269,4 +274,128 @@ test('buildAssistantSystemPrompt injects isolated per-contact AI Guide, Sales Mo
   assert.match(prompt, /PER-CONTACT SALES MODE/);
   assert.match(prompt, /Aura Vitamin C Serum/);
   assert.match(prompt, /MULTI-MODE COORDINATION/);
+});
+
+test('shouldAllowEmojiInNextReply enforces at most 1 emoji message in every 10 outgoing messages', () => {
+  const plainOutgoing = Array.from({ length: 8 }, (_, idx) => ({
+    sender: 'ai',
+    status: 'sent',
+    content: `Reply ${idx + 1}`,
+  }));
+
+  // Messages 1..9 must block emojis
+  assert.equal(shouldAllowEmojiInNextReply([], 'minimal'), false);
+  assert.equal(shouldAllowEmojiInNextReply(plainOutgoing, 'minimal'), false);
+
+  // Incoming contact messages with emojis and blocked drafts must not count toward outgoing cadence
+  const withContactEmojis = [
+    ...plainOutgoing,
+    { sender: 'contact', status: 'received', content: 'Hii 😂❤️🔥' },
+    { sender: 'ai', status: 'blocked', content: 'Blocked draft 😂' },
+  ];
+  assert.equal(shouldAllowEmojiInNextReply(withContactEmojis, 'minimal'), false);
+
+  // After 9 consecutive emoji-free outgoing messages, message 10 allows 1 emoji
+  const ninePlain = [
+    ...plainOutgoing,
+    { sender: 'ai', status: 'sent', content: 'Reply 9' },
+  ];
+  assert.equal(shouldAllowEmojiInNextReply(ninePlain, 'minimal'), true);
+  assert.equal(shouldAllowEmojiInNextReply(ninePlain, 'moderate'), true);
+  assert.equal(shouldAllowEmojiInNextReply(ninePlain, 'none'), false);
+
+  // Once message 10 uses an emoji, messages 11..19 are blocked until 9 more emoji-free replies
+  const afterTenthEmoji = [
+    ...ninePlain,
+    { sender: 'ai', status: 'sent', content: 'Achha samajh gayi 😂' },
+  ];
+  assert.equal(shouldAllowEmojiInNextReply(afterTenthEmoji, 'minimal'), false);
+
+  const eightMorePlain = [
+    ...afterTenthEmoji,
+    ...Array.from({ length: 8 }, (_, idx) => ({
+      sender: 'ai',
+      status: 'sent',
+      content: `Followup ${idx + 1}`,
+    })),
+  ];
+  assert.equal(shouldAllowEmojiInNextReply(eightMorePlain, 'minimal'), false);
+
+  const nineMorePlain = [
+    ...eightMorePlain,
+    { sender: 'ai', status: 'sent', content: 'Followup 9' },
+  ];
+  assert.equal(shouldAllowEmojiInNextReply(nineMorePlain, 'minimal'), true);
+});
+
+test('applyEmojiCadenceRule strips all emojis when ineligible and limits to 1 allowed emoji when eligible', () => {
+  const eightPlain = Array.from({ length: 8 }, (_, idx) => ({
+    sender: 'ai',
+    status: 'sent',
+    content: `Plain ${idx}`,
+  }));
+  const ninePlain = [...eightPlain, { sender: 'ai', status: 'sent', content: 'Plain 9' }];
+
+  // Ineligible turn: strips both allowed and disallowed emojis cleanly
+  assert.equal(
+    applyEmojiCadenceRule('Achha ji 😂 || Itna yaad kar rahe ho? ❤️ 😊', eightPlain, 'minimal'),
+    'Achha ji || Itna yaad kar rahe ho?'
+  );
+
+  // Eligible turn: allows at most ONE allowed emoji total across the reply
+  assert.equal(
+    applyEmojiCadenceRule('Achha ji 😂 || Itna yaad kar rahe ho? ❤️ 😊', ninePlain, 'minimal'),
+    'Achha ji 😂 || Itna yaad kar rahe ho?'
+  );
+
+  assert.equal(limitToSingleEmoji('Haan 👍 bilkul ❤️ done 😂'), 'Haan 👍 bilkul done');
+  assert.equal(stripAllEmojis('Price ₹1,499 hai 👍 ❤️'), 'Price ₹1,499 hai');
+  assert.equal(containsEmoji('Hello plain text ₹1,499'), false);
+  assert.equal(containsEmoji('Hello ❤'), true);
+});
+
+test('simulated 25-reply conversation never emits an emoji more than once per 10 outgoing messages', () => {
+  const history: Array<{ sender: string; status: string; content: string }> = [];
+  const emojiIndices: number[] = [];
+
+  for (let i = 0; i < 25; i++) {
+    history.push({ sender: 'contact', status: 'received', content: `Msg ${i + 1} 😂❤️` });
+    const filtered = applyEmojiCadenceRule(
+      `Haan ji samajh gayi 😂 ❤️ 😊`,
+      history,
+      'moderate'
+    );
+    history.push({ sender: 'ai', status: 'sent', content: filtered });
+    if (containsEmoji(filtered)) {
+      emojiIndices.push(i);
+    }
+  }
+
+  assert.deepEqual(emojiIndices, [9, 19]);
+  assert.ok(emojiIndices.length <= Math.floor(25 / 10));
+});
+
+test('buildAssistantSystemPrompt adapts turn-level emoji directive from cadence state', () => {
+  const sakshi = getDefaultSakshiPersonality('2026-12-13T00:00:00.000Z');
+  const blockedPrompt = buildAssistantSystemPrompt({
+    personality: sakshi,
+    automation: baseAutomation,
+    contact: baseContact,
+    memories: [],
+    plan: basePlan,
+    customInstructions: [],
+    emojiAllowedThisTurn: false,
+  });
+  assert.match(blockedPrompt, /FOR THIS REPLY: Use ZERO emojis/);
+
+  const allowedPrompt = buildAssistantSystemPrompt({
+    personality: sakshi,
+    automation: baseAutomation,
+    contact: baseContact,
+    memories: [],
+    plan: basePlan,
+    customInstructions: [],
+    emojiAllowedThisTurn: true,
+  });
+  assert.match(allowedPrompt, /FOR THIS REPLY: You may optionally include at most ONE single emoji/);
 });

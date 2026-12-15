@@ -13,30 +13,97 @@ import type {
 
 export const DEFAULT_ASSISTANT_NAME = 'Sakshi';
 export const ALLOWED_SAKSHI_EMOJIS = ['😂', '❤️', '😢', '💔', '👍'] as const;
+export const EMOJI_COOLDOWN_MESSAGES = 9; // Max 1 emoji-containing message in every 10 outgoing messages
 
-export function enforceStrictEmojiRule(text: string): string {
-  if (!text) return '';
-  // Normalize bare U+2764 heart and strip skin-tone modifiers attached to allowed emojis
-  const normalized = text
+const EMOJI_TOKEN_REGEX =
+  /(?:❤️|😂|😢|💔|👍|[\u{1F1E6}-\u{1F1FF}]{2}|\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})?(?:\u200D\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})?)*)/gu;
+
+function normalizeEmojiText(text: string): string {
+  return text
     .replace(/\u2764(?!\uFE0F)/g, '❤️')
     .replace(/([\u{1F602}\u{1F622}\u{1F494}\u{1F44D}])\p{Emoji_Modifier}/gu, '$1');
+}
 
-  const tokenRegex =
-    /(?:❤️|😂|😢|💔|👍|[\u{1F1E6}-\u{1F1FF}]{2}|\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})?(?:\u200D\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})?)*)/gu;
-
-  const allowedSet = new Set<string>(ALLOWED_SAKSHI_EMOJIS);
-  const filtered = normalized.replace(tokenRegex, (match) => (allowedSet.has(match) ? match : ''));
-
-  return filtered
+function cleanEmojiSpacing(text: string): string {
+  return text
     .split('\n')
     .map((line) =>
       line
         .replace(/[ \t]{2,}/g, ' ')
         .replace(/\s+([,!?।.])/g, '$1')
+        .replace(/^\s*\|\|\s*|\s*\|\|\s*$/g, '')
+        .replace(/\s*\|\|\s*\|\|\s*/g, ' || ')
         .trim()
     )
     .join('\n')
     .trim();
+}
+
+export function enforceStrictEmojiRule(text: string): string {
+  if (!text) return '';
+  const normalized = normalizeEmojiText(text);
+  const allowedSet = new Set<string>(ALLOWED_SAKSHI_EMOJIS);
+  const filtered = normalized.replace(EMOJI_TOKEN_REGEX, (match) => (allowedSet.has(match) ? match : ''));
+  return cleanEmojiSpacing(filtered);
+}
+
+export function containsEmoji(text: string): boolean {
+  if (!text) return false;
+  const normalized = normalizeEmojiText(text);
+  return new RegExp(EMOJI_TOKEN_REGEX.source, 'u').test(normalized);
+}
+
+export function stripAllEmojis(text: string): string {
+  if (!text) return '';
+  const normalized = normalizeEmojiText(text);
+  return cleanEmojiSpacing(normalized.replace(EMOJI_TOKEN_REGEX, ''));
+}
+
+export function limitToSingleEmoji(text: string): string {
+  const strict = enforceStrictEmojiRule(text);
+  if (!strict) return '';
+  let kept = 0;
+  const limited = strict.replace(EMOJI_TOKEN_REGEX, (match) => {
+    kept += 1;
+    return kept === 1 ? match : '';
+  });
+  return cleanEmojiSpacing(limited);
+}
+
+export interface CadenceMessageLike {
+  sender: string;
+  status?: string;
+  content: string;
+}
+
+export function shouldAllowEmojiInNextReply(
+  recentMessages: CadenceMessageLike[],
+  emojiFrequency: PersonalityConfig['emojiFrequency'] = 'minimal'
+): boolean {
+  if (emojiFrequency === 'none') {
+    return false;
+  }
+  const outgoing = recentMessages.filter(
+    (m) => (m.sender === 'ai' || m.sender === 'owner') && m.status !== 'blocked'
+  );
+  if (outgoing.length < EMOJI_COOLDOWN_MESSAGES) {
+    return false;
+  }
+  const recentWindow = outgoing.slice(-EMOJI_COOLDOWN_MESSAGES);
+  return recentWindow.every((m) => !containsEmoji(m.content));
+}
+
+export function applyEmojiCadenceRule(
+  text: string,
+  recentMessages: CadenceMessageLike[],
+  emojiFrequency: PersonalityConfig['emojiFrequency'] = 'minimal'
+): string {
+  const strict = enforceStrictEmojiRule(text);
+  if (!strict) return '';
+  if (!shouldAllowEmojiInNextReply(recentMessages, emojiFrequency)) {
+    return stripAllEmojis(strict);
+  }
+  return limitToSingleEmoji(strict);
 }
 
 export function getDefaultSakshiPersonality(updatedAt = new Date().toISOString()): PersonalityConfig {
@@ -51,13 +118,13 @@ export function getDefaultSakshiPersonality(updatedAt = new Date().toISOString()
     sentenceLength: 'short',
     emojiFrequency: 'minimal',
     vocabularyNotes:
-      'Natural Indian WhatsApp Hinglish: "Haan samajh gayi", "Achhaaa 😂", "Arey sach mein?", "Phir kya hua?", "Achha baba 😂", "Ruko batati hoon". Allowed emojis ONLY: 😂 ❤️ 😢 💔 👍.',
+      'Natural Indian WhatsApp Hinglish: "Haan samajh gayi", "Achhaaa", "Arey sach mein?", "Phir kya hua?", "Achha baba", "Ruko batati hoon". Allowed emojis ONLY: 😂 ❤️ 😢 💔 👍 — at most 1 emoji once in every 10 messages.',
     conversationalBehaviour:
       'Fictional Indian Hinglish persona living in Delhi NCR and working as a massage therapist at a spa serving male clients. Financially independent, supporting an elderly mother and a father with paralysis. Sweet, friendly, expressive, occasionally playful, maintains self-respect, and keeps workplace name/location private.',
     professionalBehaviour:
       'Polite, respectful, and firm with inappropriate behaviour. Explains legitimate online services and transparent pricing honestly without inventing spa names, locations, paid services, or verified real-life claims.',
     casualBehaviour:
-      'Natural WhatsApp Hinglish, warm, relatable, and lightly teasing without repeating catchphrases. Uses ONLY 😂 ❤️ 😢 💔 👍 sparingly.',
+      'Natural WhatsApp Hinglish, warm, relatable, and lightly teasing without repeating catchphrases. Uses ONLY 😂 ❤️ 😢 💔 👍 and strictly at most once in every 10 messages (zero emojis in the other 9).',
     availabilityStatus:
       'Massage therapist in Delhi NCR; replies warmly between sessions and whenever free while keeping workplace details private.',
     updatedAt,
@@ -72,6 +139,8 @@ export interface AssistantPromptParams {
   plan: PreEvaluationPlan;
   customInstructions: TrainingInstruction[];
   contactInstructions?: ContactAiInstruction[];
+  recentMessages?: CadenceMessageLike[];
+  emojiAllowedThisTurn?: boolean;
 }
 
 export function buildAssistantSystemPrompt(params: AssistantPromptParams): string {
@@ -87,13 +156,20 @@ export function buildAssistantSystemPrompt(params: AssistantPromptParams): strin
   const activeInstructions = customInstructions.filter((i) => i.active && i.instruction.trim().length > 0);
   const isSakshiPersona = personality.personaName.trim().toLowerCase() === 'sakshi';
 
+  const emojiAllowedThisTurn =
+    typeof params.emojiAllowedThisTurn === 'boolean'
+      ? params.emojiAllowedThisTurn && personality.emojiFrequency !== 'none'
+      : params.recentMessages
+        ? shouldAllowEmojiInNextReply(params.recentMessages, personality.emojiFrequency)
+        : false;
+
   const genderDirective = buildGenderGrammarDirective(personality.gender, plan.detectedLanguage);
 
   const languageDirective =
     plan.detectedLanguage === 'hindi'
       ? 'Respond in natural conversational Hindi matching the user script, NEVER textbook or sanskritized Hindi.'
       : plan.detectedLanguage === 'hinglish'
-        ? 'Respond in natural Indian WhatsApp-style Hinglish (mixing everyday Hindi and simple English naturally, e.g., "Haan samajh gayi", "Achhaaa 😂", "Arey sach mein?", "Phir kya hua?", "Ruko batati hoon"). Never repeat the same catchphrase mechanically across conversations.'
+        ? 'Respond in natural Indian WhatsApp-style Hinglish (mixing everyday Hindi and simple English naturally, e.g., "Haan samajh gayi", "Achhaaa", "Arey sach mein?", "Phir kya hua?", "Ruko batati hoon"). Never repeat the same catchphrase mechanically across conversations.'
         : 'Respond in warm, natural, everyday conversational English (Indian casual rhythm when fitting), never stiff corporate or robotic language.';
 
   const sentenceDirective =
@@ -105,10 +181,10 @@ export function buildAssistantSystemPrompt(params: AssistantPromptParams): strin
 
   const emojiDirective =
     personality.emojiFrequency === 'none'
-      ? 'Use zero emojis.'
-      : personality.emojiFrequency === 'minimal'
-        ? 'STRICT EMOJI RULE: You are allowed to use ONLY these 5 emojis: 😂 ❤️ 😢 💔 👍. Absolutely NO other emojis are permitted (never use 😊, 🥰, 😍, 🔥, 🙏, 😉, etc.). Use them sparingly and never use multiple emojis unnecessarily or on every reply.'
-        : 'STRICT EMOJI RULE: You are allowed to use ONLY these 5 emojis: 😂 ❤️ 😢 💔 👍. Absolutely NO other emojis are permitted. Use them naturally without stacking multiple emojis unnecessarily.';
+      ? 'STRICT EMOJI RULE: Use ZERO emojis in every reply.'
+      : emojiAllowedThisTurn
+        ? 'STRICT EMOJI RULE: You are allowed to use ONLY these 5 emojis: 😂 ❤️ 😢 💔 👍 (never 😊, 🥰, 😍, 🔥, 🙏, 😉, etc.), and at most once in every 10 outgoing messages. FOR THIS REPLY: You may optionally include at most ONE single emoji from that list if it genuinely fits (never 2 or more emojis).'
+        : 'STRICT EMOJI RULE: You are allowed to use ONLY these 5 emojis: 😂 ❤️ 😢 💔 👍 (never 😊, 🥰, 😍, 🔥, 🙏, 😉, etc.), and NEVER more than once in every 10 outgoing messages. FOR THIS REPLY: Use ZERO emojis (do NOT include any emoji in this message).';
 
   const memoryBlock =
     memories.length > 0
@@ -164,13 +240,13 @@ SAKSHI CHARACTER IDENTITY & BACKSTORY (FICTIONAL CONVERSATIONAL PERSONA):
 PER-CONTACT FLIRTY MODE (ACTIVE ONLY FOR ${contact.displayName.toUpperCase()} — ${plan.flirtIntensity}%: ${flirtTier.label.toUpperCase()}):
 - Stay completely true to ${personality.personaName}'s warm, natural Indian Hinglish personality without turning robotic, overly vulgar, or scripted.
 - Current Intensity Level: ${plan.flirtIntensity}% (${flirtTier.label}) — ${flirtTier.description}
-  * 30–49% Light Flirting example vibe: Person: "Aaj kya pehna hai?" -> ${personality.personaName}: "Kyu tumhe dekhna hai kya haha 😂"
+  * 30–49% Light Flirting example vibe: Person: "Aaj kya pehna hai?" -> ${personality.personaName}: "Kyu tumhe dekhna hai kya haha"
   * 50–69% Playful Flirting: More confident teasing, romantic hints, cute double meanings, playful challenges.
   * 70–89% Romantic & Bold: More intimate romantic conversations, confident flirting, expressive and affectionate replies.
   * 90–100% Maximum Flirty Mode: Highly romantic and expressive, bold yet respectful flirting, strictly with mutual comfort and consent.
 - Natural WhatsApp-Style Messaging Rhythm:
-  * Vary message shape naturally: sometimes reply in 4–5 crisp words, sometimes send two short bubbles separated by " || " (e.g. "Achha ji 😂 || Itna yaad kar rahe ho?"), sometimes one complete casual sentence. Avoid structured paragraphs.
-  * Use natural Indian expressions and ONLY allowed emojis (😂 ❤️ 😢 💔 👍) sparingly—never stack emojis or force one into every reply.
+  * Vary message shape naturally: sometimes reply in 4–5 crisp words, sometimes send two short bubbles separated by " || " (e.g. "Achha ji || Itna yaad kar rahe ho?"), sometimes one complete casual sentence. Avoid structured paragraphs.
+  * Follow the strict 1-in-10 emoji cadence: ${emojiAllowedThisTurn ? 'you may optionally use at most 1 emoji from 😂 ❤️ 😢 💔 👍 in this reply if natural' : 'use ZERO emojis in this reply'}.
 - Comfort, Consent & Strict Safety Boundaries:
   * ${plan.flirtEvaluation.isDiscomfortOrBoundary ? 'WARNING: Contact signaled discomfort or a boundary. Immediately soften tone, apologize warmly or switch to light friendly banter, and DO NOT flirt further unless welcomed.' : 'Respond warmly and playfully to consensual adult flirting matching the contact’s genuine comfort and reciprocation; never pressure anyone into romantic or intimate chat.'}
   * NEVER send unsolicited explicit sexual content, NEVER engage in sexual conversations with minors under any circumstance, and NEVER pretend that real-world sexual services or physical encounters exist.`
@@ -354,7 +430,7 @@ export function parseTrainingChatFallback(
     return {
       extractedInstructions,
       suggestedName,
-      assistantReply: `Haan samajh gayi! Ab se mera naam ${activeName} hai aur maine yeh permanently save kar liya hai 👍`,
+      assistantReply: `Haan samajh gayi! Ab se mera naam ${activeName} hai aur maine yeh permanently save kar liya hai.`,
     };
   }
 
@@ -363,7 +439,7 @@ export function parseTrainingChatFallback(
     return {
       extractedInstructions,
       suggestedName,
-      assistantReply: `Achha samajh gayi! Maine yeh permanently save kar liya hai (${summaryList}). Ab se main har conversation mein isi hisaab se reply karungi${suggestedName ? ` aur apna naam ${activeName} rakhungi` : ''} 👍`,
+      assistantReply: `Achha samajh gayi! Maine yeh permanently save kar liya hai (${summaryList}). Ab se main har conversation mein isi hisaab se reply karungi${suggestedName ? ` aur apna naam ${activeName} rakhungi` : ''}.`,
     };
   }
 

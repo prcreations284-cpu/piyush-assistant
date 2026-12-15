@@ -402,6 +402,7 @@ function seedInitialData(): void {
       existingP &&
       existingP.persona_name === 'Sakshi' &&
       (existingP.casual_behaviour.includes('🥰') ||
+        existingP.casual_behaviour.includes('sparingly.') ||
         existingP.conversational_behaviour.startsWith('Normal Indian girl working at a spa.'));
     if (isLegacyStarter || isPriorSakshiDefault) {
       updatePersonalityConfig(sakshi);
@@ -415,12 +416,15 @@ function seedInitialData(): void {
       VALUES (?, 'assistant', ?, '[]', ?)
     `).run(
       `tc-${crypto.randomUUID().slice(0, 8)}`,
-      'Hi! Main Sakshi hoon 👍 Mujhse bilkul normal ChatGPT ki tarah baat karke batao mujhe kaise baat karni chahiye — jaise "Be more funny and playful", "Don\'t entertain disrespectful people", ya "Use natural Hinglish". Jo bhi bologe main permanently yaad rakhungi!',
+      'Hi! Main Sakshi hoon. Mujhse bilkul normal ChatGPT ki tarah baat karke batao mujhe kaise baat karni chahiye — jaise "Be more funny and playful", "Don\'t entertain disrespectful people", ya "Use natural Hinglish". Jo bhi bologe main permanently yaad rakhungi!',
       now
     );
   } else {
     db.prepare(
-      `UPDATE training_chat_messages SET content = REPLACE(content, 'Main Sakshi hoon 😊', 'Main Sakshi hoon 👍') WHERE role = 'assistant'`
+      `UPDATE training_chat_messages SET content = REPLACE(content, 'Main Sakshi hoon 😊', 'Main Sakshi hoon.') WHERE role = 'assistant'`
+    ).run();
+    db.prepare(
+      `UPDATE training_chat_messages SET content = REPLACE(content, 'Main Sakshi hoon 👍', 'Main Sakshi hoon.') WHERE role = 'assistant'`
     ).run();
   }
 
