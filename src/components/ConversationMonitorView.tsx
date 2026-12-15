@@ -20,6 +20,7 @@ import { api, isStaticPreviewMode } from '../api/client';
 import type {
   AutomationConfig,
   ContactRecord,
+  ConversationSummaryRecord,
   MemoryItem,
   MessageRecord,
   PendingQueueSummary,
@@ -128,6 +129,11 @@ export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = (
 }) => {
   const [messages, setMessages] = React.useState<MessageRecord[]>([]);
   const [memories, setMemories] = React.useState<MemoryItem[]>([]);
+  const [conversationSummary, setConversationSummary] =
+    React.useState<ConversationSummaryRecord | null>(null);
+  const [showSummaryPanel, setShowSummaryPanel] = React.useState(false);
+  const [loadingOlder, setLoadingOlder] = React.useState(false);
+  const [olderSyncNote, setOlderSyncNote] = React.useState<string | null>(null);
   const [manualText, setManualText] = React.useState('');
   const [simText, setSimText] = React.useState('');
   const [simLoading, setSimLoading] = React.useState(false);
@@ -211,9 +217,11 @@ export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = (
     const res = await api.getConversation(contactId, markRead);
     setMessages(res.messages);
     setMemories(res.memories);
+    setConversationSummary(res.summary ?? null);
   }, []);
 
   React.useEffect(() => {
+    setOlderSyncNote(null);
     if (activeContact) {
       loadThread(activeContact.id, activeContact.unreadCount > 0).catch(() => {});
     }
@@ -234,6 +242,29 @@ export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = (
     if (contact.unreadCount > 0) {
       await api.markConversationRead(contact.id).catch(() => {});
       await onRefreshAll();
+    }
+  };
+
+  const handleLoadOlderMessages = async () => {
+    if (!activeContact) return;
+    setLoadingOlder(true);
+    setOlderSyncNote(null);
+    try {
+      const res = await api.syncOlderMessages(activeContact.id, 50);
+      setMessages(res.messages);
+      setMemories(res.memories);
+      setConversationSummary(res.summary);
+      if (res.syncResult.floodWaitSeconds) {
+        setOlderSyncNote(`Telegram rate limit active (${res.syncResult.floodWaitSeconds}s).`);
+      } else if (res.syncResult.syncedMessages > 0) {
+        setOlderSyncNote(`Loaded ${res.syncResult.syncedMessages} older message(s) permanently into SQLite.`);
+      } else {
+        setOlderSyncNote('All reachable Telegram history for this chat is already stored.');
+      }
+    } catch (err) {
+      setOlderSyncNote((err as Error).message);
+    } finally {
+      setLoadingOlder(false);
     }
   };
 
@@ -661,6 +692,12 @@ export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = (
 
                       {/* Clean unboxed dot-separated status line */}
                       <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-slate-500 tabular-nums">
+                        {c.chatType === 'group' && (
+                          <>
+                            <span className="font-semibold text-indigo-700">Group</span>
+                            <span aria-hidden="true">·</span>
+                          </>
+                        )}
                         <span
                           className={
                             c.onlineStatus === 'online' ? 'font-medium text-emerald-700' : 'text-slate-500'
@@ -808,6 +845,7 @@ export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = (
                       )}
                     </div>
                     <div className="text-xs text-slate-500 tabular-nums">
+                      {activeContact.chatType === 'group' ? 'Group Chat · ' : ''}
                       {activeContact.relationshipCategory} · {formatOnlineLabel(activeContact.onlineStatus)} ·{' '}
                       {memories.length} memories · {activeContact.aiGuideCount || 0} AI Guide rules
                     </div>
@@ -1044,10 +1082,56 @@ export const ConversationMonitorView: React.FC<ConversationMonitorViewProps> = (
                   </div>
                 </div>
               </div>
+              {/* Compact Persistent Context & Rolling Summary Strip */}
+              {conversationSummary && conversationSummary.summary && (
+                <div className="border-t border-slate-100 pt-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-slate-700">
+                      Saved Conversation Memory ({messages.length} msgs · {memories.length} facts)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowSummaryPanel(!showSummaryPanel)}
+                      className="text-xs font-medium text-blue-600 hover:text-blue-700"
+                    >
+                      {showSummaryPanel ? 'Hide Summary' : 'View Context Summary'}
+                    </button>
+                  </div>
+                  {showSummaryPanel && (
+                    <div className="mt-2 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700 space-y-1.5">
+                      <p className="leading-relaxed">{conversationSummary.summary}</p>
+                      {conversationSummary.openCommitments.length > 0 && (
+                        <p className="text-slate-600">
+                          <strong>Open Commitments:</strong> {conversationSummary.openCommitments.join(' · ')}
+                        </p>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Messages Timeline */}
             <div className="flex-1 space-y-3 p-5 max-h-[420px] overflow-y-auto bg-slate-50/50">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-1">
+                <span className="text-[11px] font-mono text-slate-500 tabular-nums">
+                  {messages.length} message{messages.length === 1 ? '' : 's'} stored in SQLite
+                </span>
+                <button
+                  type="button"
+                  disabled={loadingOlder}
+                  onClick={handleLoadOlderMessages}
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3 w-3 ${loadingOlder ? 'animate-spin' : ''}`} />
+                  <span>{loadingOlder ? 'Fetching older...' : 'Load Older from Telegram'}</span>
+                </button>
+              </div>
+              {olderSyncNote && (
+                <div className="rounded-md border border-slate-200 bg-white px-3 py-1.5 text-[11px] text-slate-600">
+                  {olderSyncNote}
+                </div>
+              )}
               {messages.length === 0 ? (
                 <p className="py-10 text-center text-xs text-slate-500">
                   No messages logged in this thread yet. Test the Decision Engine below or connect your Telegram account.

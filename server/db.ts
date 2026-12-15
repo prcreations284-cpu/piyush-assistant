@@ -4,6 +4,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { clampFlirtDelay, clampFlirtIntensity } from './engine/flirtyMode.ts';
+import {
+  buildDeterministicConversationSummary,
+  extractStructuredFactsFromMessage,
+  isDuplicateOrNearDuplicateMemory,
+} from './engine/memoryEngine.ts';
 import { computePendingQueueSummary } from './engine/pendingProcessor.ts';
 import {
   DEFAULT_ASSISTANT_NAME,
@@ -15,6 +20,8 @@ import type {
   ContactAiGuideMessage,
   ContactAiInstruction,
   ContactRecord,
+  ConversationSummaryRecord,
+  DatabaseBackupInfo,
   LinkResource,
   MemoryItem,
   MessageRecord,
@@ -54,10 +61,12 @@ function resolveWritableDataDir(): string {
 const DATA_DIR = resolveWritableDataDir();
 const UPLOAD_DIR = path.resolve(DATA_DIR, 'uploads');
 const AVATAR_DIR = path.resolve(UPLOAD_DIR, 'avatars');
+const BACKUP_DIR = path.resolve(DATA_DIR, 'backups');
 const DB_PATH = path.resolve(DATA_DIR, 'personal_ai.db');
 
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 fs.mkdirSync(AVATAR_DIR, { recursive: true });
+fs.mkdirSync(BACKUP_DIR, { recursive: true });
 
 export const db = new DatabaseSync(DB_PATH);
 
@@ -156,7 +165,33 @@ export function initDatabase(): void {
       account_display_name TEXT,
       account_username TEXT,
       last_connected_at TEXT,
-      manual_disconnected INTEGER NOT NULL DEFAULT 0
+      manual_disconnected INTEGER NOT NULL DEFAULT 0,
+      account_telegram_id TEXT,
+      last_active_account_id TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS telegram_accounts (
+      account_telegram_id TEXT PRIMARY KEY,
+      api_id_enc TEXT NOT NULL,
+      api_hash_enc TEXT NOT NULL,
+      session_string_enc TEXT NOT NULL,
+      phone_masked TEXT,
+      account_display_name TEXT,
+      account_username TEXT,
+      last_connected_at TEXT,
+      manual_disconnected INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS conversation_summaries (
+      contact_id TEXT PRIMARY KEY,
+      summary TEXT NOT NULL DEFAULT '',
+      ongoing_topics TEXT NOT NULL DEFAULT '[]',
+      open_commitments TEXT NOT NULL DEFAULT '[]',
+      last_summarized_message_id TEXT,
+      summarized_message_count INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (contact_id) REFERENCES contacts(id) ON DELETE CASCADE
     );
 
     CREATE TABLE IF NOT EXISTS contacts (
@@ -458,6 +493,18 @@ function seedInitialData(): void {
   } catch {
     // Column already exists
   }
+  const sessionMigrations = [
+    'ALTER TABLE telegram_session ADD COLUMN account_telegram_id TEXT',
+    'ALTER TABLE telegram_session ADD COLUMN last_active_account_id TEXT',
+  ];
+  for (const sql of sessionMigrations) {
+    try {
+      db.exec(sql);
+    } catch {
+      // Column already exists
+    }
+  }
+
   const contactMigrations = [
     "ALTER TABLE contacts ADD COLUMN personality_mode TEXT NOT NULL DEFAULT 'normal'",
     "ALTER TABLE contacts ADD COLUMN custom_personality_prompt TEXT NOT NULL DEFAULT ''",
@@ -469,6 +516,9 @@ function seedInitialData(): void {
     "ALTER TABLE contacts ADD COLUMN last_seen_at TEXT",
     "ALTER TABLE contacts ADD COLUMN unread_count INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE contacts ADD COLUMN last_message_preview TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE contacts ADD COLUMN account_telegram_id TEXT NOT NULL DEFAULT 'default'",
+    "ALTER TABLE contacts ADD COLUMN conversation_id TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE contacts ADD COLUMN chat_type TEXT NOT NULL DEFAULT 'private'",
   ];
   for (const sql of contactMigrations) {
     try {
@@ -483,6 +533,9 @@ function seedInitialData(): void {
     "ALTER TABLE messages ADD COLUMN processing_status TEXT NOT NULL DEFAULT 'none'",
     "ALTER TABLE messages ADD COLUMN processing_error TEXT",
     "ALTER TABLE messages ADD COLUMN reply_attempts INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE messages ADD COLUMN account_telegram_id TEXT NOT NULL DEFAULT 'default'",
+    "ALTER TABLE messages ADD COLUMN conversation_id TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE messages ADD COLUMN direction TEXT NOT NULL DEFAULT 'incoming'",
   ];
   for (const sql of messageMigrations) {
     try {
@@ -491,9 +544,27 @@ function seedInitialData(): void {
       // Column already exists
     }
   }
+
+  // Additive non-destructive backfill for pre-existing rows
+  db.exec(`
+    UPDATE contacts SET conversation_id = telegram_user_id WHERE COALESCE(conversation_id, '') = '';
+    UPDATE messages SET direction = CASE WHEN sender = 'contact' THEN 'incoming' ELSE 'outgoing' END
+      WHERE direction IS NULL OR direction NOT IN ('incoming', 'outgoing') OR (sender != 'contact' AND direction = 'incoming');
+    UPDATE messages SET
+      account_telegram_id = COALESCE((SELECT account_telegram_id FROM contacts WHERE contacts.id = messages.contact_id), 'default'),
+      conversation_id = COALESCE((SELECT NULLIF(conversation_id, '') FROM contacts WHERE contacts.id = messages.contact_id), (SELECT telegram_user_id FROM contacts WHERE contacts.id = messages.contact_id), '')
+    WHERE COALESCE(conversation_id, '') = '';
+  `);
+
   try {
     db.exec(
       "CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_contact_tg_msg ON messages(contact_id, telegram_message_id) WHERE telegram_message_id IS NOT NULL"
+    );
+    db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_contacts_account_tg ON contacts(account_telegram_id, telegram_user_id)"
+    );
+    db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_messages_contact_created ON messages(contact_id, created_at)"
     );
   } catch {
     // Index already exists
@@ -716,6 +787,29 @@ function seedInitialData(): void {
     insertLog.run('log-3', 'promotion', 'info', 'Suppressed weekly promotion for Meera Joshi (opted out).', 'c-meera', t4);
     insertLog.run('log-4', 'telegram', 'info', 'MTProto client ready — awaiting personal Telegram phone verification.', null, now);
   }
+
+  // Ensure all seeded or upgraded rows have normalized direction/conversation_id and initial rolling summaries
+  db.exec(`
+    UPDATE contacts SET conversation_id = telegram_user_id WHERE COALESCE(conversation_id, '') = '';
+    UPDATE messages SET direction = CASE WHEN sender = 'contact' THEN 'incoming' ELSE 'outgoing' END
+      WHERE direction IS NULL OR direction NOT IN ('incoming', 'outgoing') OR (sender != 'contact' AND direction = 'incoming');
+    UPDATE messages SET
+      account_telegram_id = COALESCE((SELECT account_telegram_id FROM contacts WHERE contacts.id = messages.contact_id), 'default'),
+      conversation_id = COALESCE((SELECT NULLIF(conversation_id, '') FROM contacts WHERE contacts.id = messages.contact_id), (SELECT telegram_user_id FROM contacts WHERE contacts.id = messages.contact_id), '')
+    WHERE COALESCE(conversation_id, '') = '';
+  `);
+
+  const contactsMissingSummary = db
+    .prepare(`
+      SELECT DISTINCT m.contact_id
+      FROM messages m
+      LEFT JOIN conversation_summaries s ON s.contact_id = m.contact_id
+      WHERE s.contact_id IS NULL
+    `)
+    .all() as Array<{ contact_id: string }>;
+  for (const row of contactsMissingSummary) {
+    refreshDeterministicConversationSummary(row.contact_id);
+  }
 }
 
 export function logActivity(
@@ -906,10 +1000,22 @@ export function updateAutomationConfig(patch: Partial<AutomationConfig>): Automa
   return next;
 }
 
+export function getActiveAccountScopeId(): string {
+  const row = db
+    .prepare('SELECT account_telegram_id, last_active_account_id FROM telegram_session WHERE id = 1')
+    .get() as { account_telegram_id?: string | null; last_active_account_id?: string | null } | undefined;
+  const active = String(row?.account_telegram_id || row?.last_active_account_id || '').trim();
+  return active || 'default';
+}
+
 function mapContactRow(row: Record<string, unknown>): ContactRecord {
+  const telegramUserId = String(row.telegram_user_id);
   return {
     id: String(row.id),
-    telegramUserId: String(row.telegram_user_id),
+    telegramUserId,
+    accountTelegramId: String(row.account_telegram_id || 'default'),
+    conversationId: String(row.conversation_id || telegramUserId),
+    chatType: row.chat_type === 'group' ? 'group' : 'private',
     displayName: String(row.display_name),
     username: String(row.username),
     phone: String(row.phone),
@@ -943,9 +1049,9 @@ function mapContactRow(row: Record<string, unknown>): ContactRecord {
   };
 }
 
-export function listContacts(): ContactRecord[] {
-  const rows = db
-    .prepare(`
+export function listContacts(accountScope?: string): ContactRecord[] {
+  const scope = accountScope || getActiveAccountScopeId();
+  const sqlBase = `
       SELECT
         c.*,
         (
@@ -961,9 +1067,17 @@ export function listContacts(): ContactRecord[] {
           LIMIT 1
         ) AS latest_msg_content
       FROM contacts c
-      ORDER BY c.last_message_at DESC
-    `)
-    .all() as Array<Record<string, unknown>>;
+  `;
+  const rows =
+    scope === 'all'
+      ? (db.prepare(`${sqlBase} ORDER BY c.last_message_at DESC`).all() as Array<Record<string, unknown>>)
+      : scope === 'default'
+        ? (db
+            .prepare(`${sqlBase} WHERE c.account_telegram_id = 'default' ORDER BY c.last_message_at DESC`)
+            .all() as Array<Record<string, unknown>>)
+        : (db
+            .prepare(`${sqlBase} WHERE c.account_telegram_id IN ('default', ?) ORDER BY c.last_message_at DESC`)
+            .all(scope) as Array<Record<string, unknown>>);
   return rows.map(mapContactRow);
 }
 
@@ -1125,10 +1239,20 @@ export function listPromotionHistory(): PromotionHistoryItem[] {
 }
 
 function mapMessageRow(row: Record<string, unknown>): MessageRecord {
+  const sender = row.sender as MessageRecord['sender'];
+  const direction =
+    row.direction === 'outgoing' || row.direction === 'incoming'
+      ? (row.direction as MessageRecord['direction'])
+      : sender === 'contact'
+        ? 'incoming'
+        : 'outgoing';
   return {
     id: String(row.id),
     contactId: String(row.contact_id),
-    sender: row.sender as MessageRecord['sender'],
+    accountTelegramId: String(row.account_telegram_id || 'default'),
+    conversationId: String(row.conversation_id || ''),
+    direction,
+    sender,
     content: String(row.content),
     messageType: row.message_type as MessageRecord['messageType'],
     mediaUrl: row.media_url ? String(row.media_url) : null,
@@ -1171,11 +1295,34 @@ export function listMessages(contactId?: string): MessageRecord[] {
   return rows.map(mapMessageRow);
 }
 
+export function listMessagesForAccount(accountScope?: string): MessageRecord[] {
+  const scope = accountScope || getActiveAccountScopeId();
+  if (scope === 'all') {
+    return listAllMessages();
+  }
+  const rows =
+    scope === 'default'
+      ? (db
+          .prepare("SELECT * FROM messages WHERE account_telegram_id = 'default' ORDER BY created_at ASC, COALESCE(telegram_message_id, 0) ASC")
+          .all() as Array<Record<string, unknown>>)
+      : (db
+          .prepare("SELECT * FROM messages WHERE account_telegram_id IN ('default', ?) ORDER BY created_at ASC, COALESCE(telegram_message_id, 0) ASC")
+          .all(scope) as Array<Record<string, unknown>>);
+  return rows.map(mapMessageRow);
+}
+
 export function listAllMessages(): MessageRecord[] {
   const rows = db
     .prepare('SELECT * FROM messages ORDER BY created_at ASC, COALESCE(telegram_message_id, 0) ASC')
     .all() as Array<Record<string, unknown>>;
   return rows.map(mapMessageRow);
+}
+
+export function getOldestTelegramMessageId(contactId: string): number | null {
+  const row = db
+    .prepare('SELECT MIN(telegram_message_id) as min_id FROM messages WHERE contact_id = ? AND telegram_message_id IS NOT NULL')
+    .get(contactId) as { min_id: number | null } | undefined;
+  return row && typeof row.min_id === 'number' && Number.isFinite(row.min_id) ? row.min_id : null;
 }
 
 export function listActivityLogs(limit = 40): ActivityLog[] {
@@ -1498,15 +1645,119 @@ export function clearContactAiGuideMessages(contactId: string, contactName = 'th
   );
 }
 
+// ---------- Long-Term Memory, Rolling Summaries & Backup Helpers ----------
+
+export function upsertMemoryForContact(
+  contactId: string,
+  memoryType: MemoryItem['memoryType'],
+  content: string,
+  source: MemoryItem['source'] = 'conversation'
+): MemoryItem | null {
+  const clean = content.trim();
+  if (clean.length < 4) return null;
+  const existing = listMemoriesForContact(contactId);
+  if (isDuplicateOrNearDuplicateMemory(existing, clean)) {
+    return null;
+  }
+  const now = new Date().toISOString();
+  const item: MemoryItem = {
+    id: `m-${crypto.randomUUID().slice(0, 8)}`,
+    contactId,
+    memoryType,
+    content: clean,
+    source,
+    createdAt: now,
+    updatedAt: now,
+  };
+  db.prepare(`
+    INSERT INTO memories (id, contact_id, memory_type, content, source, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).run(item.id, item.contactId, item.memoryType, item.content, item.source, item.createdAt, item.updatedAt);
+  return item;
+}
+
+export function extractAndSaveMemoriesFromMessage(
+  contactId: string,
+  content: string,
+  sender: MessageRecord['sender']
+): MemoryItem[] {
+  const candidates = extractStructuredFactsFromMessage(content, sender);
+  const created: MemoryItem[] = [];
+  for (const c of candidates) {
+    const inserted = upsertMemoryForContact(contactId, c.memoryType, c.content, 'conversation');
+    if (inserted) created.push(inserted);
+  }
+  return created;
+}
+
+export function getConversationSummary(contactId: string): ConversationSummaryRecord | null {
+  const row = db
+    .prepare('SELECT * FROM conversation_summaries WHERE contact_id = ?')
+    .get(contactId) as Record<string, unknown> | undefined;
+  if (!row) return null;
+  return {
+    contactId: String(row.contact_id),
+    summary: String(row.summary || ''),
+    ongoingTopics: safeJsonArray<string>(row.ongoing_topics, []),
+    openCommitments: safeJsonArray<string>(row.open_commitments, []),
+    lastSummarizedMessageId: row.last_summarized_message_id ? String(row.last_summarized_message_id) : null,
+    summarizedMessageCount: Math.max(0, Number(row.summarized_message_count || 0)),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+export function upsertConversationSummary(record: ConversationSummaryRecord): ConversationSummaryRecord {
+  db.prepare(`
+    INSERT INTO conversation_summaries (
+      contact_id, summary, ongoing_topics, open_commitments,
+      last_summarized_message_id, summarized_message_count, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(contact_id) DO UPDATE SET
+      summary = excluded.summary,
+      ongoing_topics = excluded.ongoing_topics,
+      open_commitments = excluded.open_commitments,
+      last_summarized_message_id = excluded.last_summarized_message_id,
+      summarized_message_count = excluded.summarized_message_count,
+      updated_at = excluded.updated_at
+  `).run(
+    record.contactId,
+    record.summary.trim(),
+    JSON.stringify(record.ongoingTopics || []),
+    JSON.stringify(record.openCommitments || []),
+    record.lastSummarizedMessageId,
+    record.summarizedMessageCount,
+    record.updatedAt
+  );
+  return record;
+}
+
+export function refreshDeterministicConversationSummary(contactId: string): ConversationSummaryRecord | null {
+  const contact = getContactById(contactId);
+  if (!contact) return null;
+  const messages = listMessages(contactId);
+  const memories = listMemoriesForContact(contactId);
+  const existing = getConversationSummary(contactId);
+  const next = buildDeterministicConversationSummary({
+    contact,
+    messages,
+    memories,
+    existingSummary: existing,
+  });
+  return upsertConversationSummary(next);
+}
+
 // ---------- Telegram Sync & Pending Queue Persistence ----------
 
 export function upsertTelegramSyncedMessage(params: {
   contactId: string;
+  accountTelegramId?: string;
+  conversationId?: string;
   telegramMessageId: number;
   sender: 'contact' | 'owner' | 'ai';
   content: string;
   messageType: MessageRecord['messageType'];
   mediaUrl: string | null;
+  replyToMessageId?: string | null;
   status: MessageRecord['status'];
   readStatus: 'read' | 'unread';
   processingStatus: MessageRecord['processingStatus'];
@@ -1517,9 +1768,21 @@ export function upsertTelegramSyncedMessage(params: {
     .get(params.contactId, params.telegramMessageId) as Record<string, unknown> | undefined;
 
   if (existing) {
-    // Only update readStatus if Telegram says it's read now; never reset replied status
+    // Update readStatus if Telegram says it's read now; also advance pending/failed incoming to 'replied' if a newer owner/ai reply now exists
     if (params.readStatus === 'read' && existing.read_status === 'unread') {
       db.prepare('UPDATE messages SET read_status = ? WHERE id = ?').run('read', String(existing.id));
+    }
+    if (
+      existing.sender === 'contact' &&
+      params.processingStatus === 'replied' &&
+      existing.processing_status !== 'replied'
+    ) {
+      db.prepare(
+        "UPDATE messages SET processing_status = 'replied', read_status = 'read' WHERE id = ?"
+      ).run(String(existing.id));
+    }
+    if (params.mediaUrl && !existing.media_url) {
+      db.prepare('UPDATE messages SET media_url = ? WHERE id = ?').run(params.mediaUrl, String(existing.id));
     }
     const refreshed = db
       .prepare('SELECT * FROM messages WHERE id = ?')
@@ -1528,21 +1791,30 @@ export function upsertTelegramSyncedMessage(params: {
   }
 
   const msgId = `msg-${crypto.randomUUID().slice(0, 10)}`;
+  const direction = params.sender === 'contact' ? 'incoming' : 'outgoing';
+  const contact = getContactById(params.contactId);
+  const accountTelegramId = params.accountTelegramId || contact?.accountTelegramId || 'default';
+  const conversationId = params.conversationId || contact?.conversationId || contact?.telegramUserId || '';
+
   db.prepare(`
     INSERT INTO messages (
-      id, contact_id, sender, content, message_type, media_url, reply_to_message_id,
+      id, contact_id, account_telegram_id, conversation_id, direction,
+      sender, content, message_type, media_url, reply_to_message_id,
       status, decision_action, decision_reason, detected_language, matched_voice_id,
       matched_link_id, matched_product_id, telegram_message_id, read_status,
       processing_status, processing_error, reply_attempts, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     msgId,
     params.contactId,
+    accountTelegramId,
+    conversationId,
+    direction,
     params.sender,
     params.content,
     params.messageType,
     params.mediaUrl,
-    null,
+    params.replyToMessageId || null,
     params.status,
     null,
     null,
@@ -1557,6 +1829,9 @@ export function upsertTelegramSyncedMessage(params: {
     0,
     params.createdAt
   );
+
+  // Extract long-term memories permanently on every newly synced Telegram message
+  extractAndSaveMemoriesFromMessage(params.contactId, params.content, params.sender);
 
   const insertedRow = db
     .prepare('SELECT * FROM messages WHERE id = ?')
@@ -1596,7 +1871,137 @@ export function markContactMessagesRead(contactId: string): void {
 }
 
 export function getPendingQueueSummaryFromDb(): PendingQueueSummary {
-  return computePendingQueueSummary(listContacts(), listAllMessages());
+  return computePendingQueueSummary(listContacts(), listMessagesForAccount());
+}
+
+// ---------- SQLite Automatic & Manual Backups ----------
+
+let backupTimer: ReturnType<typeof setInterval> | null = null;
+
+export function listDatabaseBackups(): DatabaseBackupInfo[] {
+  if (!fs.existsSync(BACKUP_DIR)) return [];
+  const entries = fs
+    .readdirSync(BACKUP_DIR)
+    .filter((f) => f.endsWith('.db'))
+    .map((filename) => {
+      const fullPath = path.resolve(BACKUP_DIR, filename);
+      if (!fullPath.startsWith(BACKUP_DIR)) return null;
+      const stat = fs.statSync(fullPath);
+      return {
+        filename,
+        sizeBytes: stat.size,
+        createdAt: stat.mtime.toISOString(),
+      };
+    })
+    .filter((item): item is DatabaseBackupInfo => item !== null)
+    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  return entries;
+}
+
+export function createDatabaseBackup(reason = 'scheduled'): DatabaseBackupInfo {
+  fs.mkdirSync(BACKUP_DIR, { recursive: true });
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const safeReason = reason.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 20) || 'backup';
+  const filename = `personal_ai_${stamp}_${safeReason}.db`;
+  const targetPath = path.resolve(BACKUP_DIR, filename);
+  if (!targetPath.startsWith(BACKUP_DIR)) {
+    throw new Error('Invalid backup path.');
+  }
+
+  try {
+    db.exec('PRAGMA wal_checkpoint(PASSIVE);');
+  } catch {
+    // Non-fatal checkpoint fallback
+  }
+
+  const escapedPath = targetPath.replace(/'/g, "''");
+  try {
+    db.exec(`VACUUM INTO '${escapedPath}'`);
+  } catch {
+    fs.copyFileSync(DB_PATH, targetPath);
+  }
+
+  // Retain latest 10 snapshots so disk usage stays bounded
+  const all = listDatabaseBackups();
+  for (const old of all.slice(10)) {
+    const oldPath = path.resolve(BACKUP_DIR, old.filename);
+    if (oldPath.startsWith(BACKUP_DIR)) {
+      try {
+        fs.unlinkSync(oldPath);
+      } catch {
+        // Ignore cleanup failure
+      }
+    }
+  }
+
+  const stat = fs.statSync(targetPath);
+  return {
+    filename,
+    sizeBytes: stat.size,
+    createdAt: stat.mtime.toISOString(),
+  };
+}
+
+export function startPeriodicDatabaseBackups(): void {
+  const existing = listDatabaseBackups();
+  const latestMs = existing[0] ? new Date(existing[0].createdAt).getTime() : 0;
+  if (!latestMs || Date.now() - latestMs > 1000 * 60 * 10) {
+    try {
+      createDatabaseBackup('startup');
+    } catch {
+      // Do not crash boot if backup fails on read-only fallback
+    }
+  }
+  if (backupTimer) return;
+  backupTimer = setInterval(() => {
+    try {
+      createDatabaseBackup('auto');
+    } catch {
+      // Ignore transient periodic backup error
+    }
+  }, 1000 * 60 * 60 * 6);
+  if (typeof backupTimer.unref === 'function') {
+    backupTimer.unref();
+  }
+}
+
+export function stopPeriodicDatabaseBackups(): void {
+  if (backupTimer) {
+    clearInterval(backupTimer);
+    backupTimer = null;
+  }
+}
+
+export function getDatabaseStorageInfo(): {
+  dbPath: string;
+  backupDir: string;
+  dbSizeBytes: number;
+  totalContacts: number;
+  totalMessages: number;
+  totalMemories: number;
+  totalSummaries: number;
+  backups: DatabaseBackupInfo[];
+} {
+  let dbSizeBytes = 0;
+  try {
+    dbSizeBytes = fs.statSync(DB_PATH).size;
+  } catch {
+    dbSizeBytes = 0;
+  }
+  const contactsCount = (db.prepare('SELECT COUNT(*) as c FROM contacts').get() as { c: number }).c;
+  const messagesCount = (db.prepare('SELECT COUNT(*) as c FROM messages').get() as { c: number }).c;
+  const memoriesCount = (db.prepare('SELECT COUNT(*) as c FROM memories').get() as { c: number }).c;
+  const summariesCount = (db.prepare('SELECT COUNT(*) as c FROM conversation_summaries').get() as { c: number }).c;
+  return {
+    dbPath: DB_PATH,
+    backupDir: BACKUP_DIR,
+    dbSizeBytes,
+    totalContacts: contactsCount,
+    totalMessages: messagesCount,
+    totalMemories: memoriesCount,
+    totalSummaries: summariesCount,
+    backups: listDatabaseBackups(),
+  };
 }
 
 // ---------- Portal Authentication & Session Storage ----------

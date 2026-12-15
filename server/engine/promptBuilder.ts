@@ -6,7 +6,9 @@ import type {
   AutomationConfig,
   ContactAiInstruction,
   ContactRecord,
+  ConversationSummaryRecord,
   MemoryItem,
+  MessageRecord,
   PersonalityConfig,
   TrainingInstruction,
 } from '../types.ts';
@@ -141,6 +143,8 @@ export interface AssistantPromptParams {
   contactInstructions?: ContactAiInstruction[];
   recentMessages?: CadenceMessageLike[];
   emojiAllowedThisTurn?: boolean;
+  conversationSummary?: ConversationSummaryRecord | null;
+  recalledOlderMessages?: MessageRecord[];
 }
 
 export function buildAssistantSystemPrompt(params: AssistantPromptParams): string {
@@ -152,6 +156,8 @@ export function buildAssistantSystemPrompt(params: AssistantPromptParams): strin
     plan,
     customInstructions,
     contactInstructions = [],
+    conversationSummary = null,
+    recalledOlderMessages = [],
   } = params;
   const activeInstructions = customInstructions.filter((i) => i.active && i.instruction.trim().length > 0);
   const isSakshiPersona = personality.personaName.trim().toLowerCase() === 'sakshi';
@@ -313,11 +319,15 @@ PRIORITY 3 — DEFAULT CONVERSATION STYLE (WHATSAPP HINGLISH BASELINE):
 - Show genuine conversational interest and emotions naturally (e.g., "Phir kya hua?", "Tum batao?", "Arey sach mein?"), keeping vocabulary, emotional tone, and style consistent across conversations.
 - Reference past contact context naturally when memory is available.
 
-CONTACT CONTEXT (${contact.displayName}):
+CONTACT CONTEXT (${contact.displayName}${contact.chatType === 'group' ? ' · Telegram Group Chat' : ''}):
 - Relationship: ${contact.relationshipCategory}
 - Notes: ${contact.notes || 'None'}
-- Isolated Memories:
-${memoryBlock}
+- Rolling Conversation Summary: ${conversationSummary?.summary || 'No older summary yet.'}
+- Ongoing Topics: ${conversationSummary?.ongoingTopics?.length ? conversationSummary.ongoingTopics.join(' | ') : 'None recorded'}
+- Open Commitments / Pending Follow-ups: ${conversationSummary?.openCommitments?.length ? conversationSummary.openCommitments.join(' | ') : 'None'}
+- Isolated Long-Term Memories (${Math.min(25, memories.length)}):
+${memories.slice(0, 25).length > 0 ? memories.slice(0, 25).map((m) => `- [${m.memoryType}] ${m.content}`).join('\n') : '- No prior stored memories for this contact yet.'}
+${recalledOlderMessages.length > 0 ? `- Recalled Earlier Messages Matching Current Topic:\n${recalledOlderMessages.map((m) => `  * [${m.createdAt.slice(0, 10)} ${m.sender.toUpperCase()}]: ${m.content}`).join('\n')}` : ''}
 
 SCOPED TRAINING EXAMPLES:
 ${trainingBlock}
@@ -326,11 +336,15 @@ APPROVED RESOURCES:
 ${approvedLinkBlock}
 ${approvedProductBlock}
 
+CRITICAL CONTINUITY INSTRUCTION:
+- Never act as if you forgot previous conversations with ${contact.displayName}. Continue naturally from prior discussions, preferences, commitments, and relationship context above.
+
 OUTPUT FORMAT (STRICT JSON ONLY):
-Return a single JSON object with exactly two string keys and no markdown wrapper:
+Return a single JSON object and no markdown wrapper:
 {
   "replyText": "string",
-  "extractedMemory": "string or empty string"
+  "extractedMemory": "string or empty string",
+  "extractedMemories": [{ "memoryType": "personal_detail | preference | interest | product_interest | discussion | pending_question", "content": "concise fact" }]
 }
 `.trim();
 }

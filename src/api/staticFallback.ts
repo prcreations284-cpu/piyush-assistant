@@ -3,6 +3,7 @@ import type {
   ContactAiGuideMessage,
   ContactAiInstruction,
   ContactRecord,
+  ConversationSummaryRecord,
   DashboardPayload,
   LinkResource,
   MemoryItem,
@@ -25,6 +26,7 @@ export interface StaticStore {
   automation: AutomationConfig;
   contacts: ContactRecord[];
   memories: MemoryItem[];
+  summaries: ConversationSummaryRecord[];
   training: TrainingExample[];
   trainingInstructions: TrainingInstruction[];
   trainingChatMessages: TrainingChatMessage[];
@@ -268,6 +270,7 @@ function createInitialStore(): StaticStore {
         updatedAt: t2,
       },
     ],
+    summaries: [],
     training: [
       {
         id: 'tr-1',
@@ -531,6 +534,7 @@ export function loadStaticStore(): StaticStore {
           },
           contacts,
           memories: Array.isArray(parsed.memories) ? parsed.memories : initial.memories,
+          summaries: Array.isArray(parsed.summaries) ? parsed.summaries : initial.summaries,
           training: Array.isArray(parsed.training) ? parsed.training : initial.training,
           trainingInstructions: Array.isArray(parsed.trainingInstructions)
             ? parsed.trainingInstructions

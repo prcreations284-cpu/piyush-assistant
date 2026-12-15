@@ -6,6 +6,7 @@ import express, { type Request, type Response, type NextFunction } from 'express
 import multer from 'multer';
 import {
   analyzeTrainingMaterial,
+  generateLlmConversationSummary,
   generatePersonalAiReply,
   listNvidiaModels,
   runContactAiGuideTurn,
@@ -19,11 +20,16 @@ import {
   clearContactAiGuideMessages,
   clearContactAiInstructions,
   clearTrainingChatMessages,
+  createDatabaseBackup,
   db,
   deleteContactAiInstruction,
   deleteTrainingInstruction,
+  extractAndSaveMemoriesFromMessage,
+  getActiveAccountScopeId,
   getAutomationConfig,
   getContactById,
+  getConversationSummary,
+  getDatabaseStorageInfo,
   getPendingQueueSummaryFromDb,
   getPersonalityConfig,
   getPortalAuthStatus,
@@ -31,13 +37,13 @@ import {
   getWeeklyPromotionSettings,
   initDatabase,
   listActivityLogs,
-  listAllMessages,
   listContactAiGuideMessages,
   listContactAiInstructions,
   listContacts,
   listLinks,
   listMemoriesForContact,
   listMessages,
+  listMessagesForAccount,
   listProducts,
   listPromotionHistory,
   listTrainingChatMessages,
@@ -47,14 +53,20 @@ import {
   logActivity,
   markContactMessagesRead,
   markMessagesProcessingStatus,
+  refreshDeterministicConversationSummary,
   resetPersonalityToDefault,
   resetTrainingInstructions,
   restoreDefaultAssistantName,
   revokePortalSession,
+  startPeriodicDatabaseBackups,
+  stopPeriodicDatabaseBackups,
   updateAutomationConfig,
   updateContactAiInstruction,
   updatePersonalityConfig,
   updateTrainingInstruction,
+  upsertConversationSummary,
+  upsertMemoryForContact,
+  upsertTelegramSyncedMessage,
 } from './server/db.ts';
 import { evaluateDecisionContext } from './server/engine/decisionEngine.ts';
 import {
@@ -70,6 +82,7 @@ import {
 import { mtprotoService } from './server/telegram/mtprotoService.ts';
 import type {
   ContactAiInstruction,
+  ConversationSummaryRecord,
   DecisionEvaluationResult,
   MessageRecord,
   TrainingInstruction,
@@ -80,6 +93,7 @@ const contactPipelineQueues = new Map<string, Promise<void>>();
 const PORTAL_COOKIE_NAME = 'sakshi_portal_session';
 
 initDatabase();
+startPeriodicDatabaseBackups();
 
 const app = express();
 app.set('trust proxy', 1);
@@ -202,6 +216,9 @@ async function processIncomingMessagePipeline(params: {
         incomingMessage: {
           id: String(existingTgRow.id),
           contactId: contact.id,
+          accountTelegramId: contact.accountTelegramId,
+          conversationId: contact.conversationId,
+          direction: 'incoming',
           sender: 'contact',
           content: String(existingTgRow.content),
           messageType: existingTgRow.message_type as MessageRecord['messageType'],
@@ -281,6 +298,9 @@ async function processIncomingMessagePipeline(params: {
     incomingMsg = {
       id: `msg-${crypto.randomUUID().slice(0, 8)}`,
       contactId: contact.id,
+      accountTelegramId: contact.accountTelegramId || 'default',
+      conversationId: contact.conversationId || contact.telegramUserId,
+      direction: 'incoming',
       sender: 'contact',
       content: params.incomingText,
       messageType: params.messageType || 'text',
@@ -303,14 +323,18 @@ async function processIncomingMessagePipeline(params: {
 
     db.prepare(`
       INSERT INTO messages (
-        id, contact_id, sender, content, message_type, media_url, reply_to_message_id,
+        id, contact_id, account_telegram_id, conversation_id, direction,
+        sender, content, message_type, media_url, reply_to_message_id,
         status, decision_action, decision_reason, detected_language, matched_voice_id,
         matched_link_id, matched_product_id, telegram_message_id, read_status,
         processing_status, processing_error, reply_attempts, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       incomingMsg.id,
       incomingMsg.contactId,
+      incomingMsg.accountTelegramId || 'default',
+      incomingMsg.conversationId || contact.telegramUserId,
+      'incoming',
       incomingMsg.sender,
       incomingMsg.content,
       incomingMsg.messageType,
@@ -338,6 +362,10 @@ async function processIncomingMessagePipeline(params: {
       contact.id
     );
   }
+
+  // Always extract durable personal facts/interests/questions permanently into SQLite
+  extractAndSaveMemoriesFromMessage(contact.id, params.incomingText, 'contact');
+  const refreshedMemories = listMemoriesForContact(contact.id);
 
   if (plan.isPromotionOptOut) {
     db.prepare('UPDATE contacts SET promotional_opt_in = 0 WHERE id = ?').run(contact.id);
@@ -381,6 +409,7 @@ async function processIncomingMessagePipeline(params: {
         const threadContext = params.existingIncomingMessage
           ? recentMessages
           : [...recentMessages, incomingMsg];
+        const conversationSummary = getConversationSummary(contact.id);
 
         const generated = await generatePersonalAiReply({
           incomingText: params.incomingText,
@@ -391,11 +420,12 @@ async function processIncomingMessagePipeline(params: {
           },
           personality,
           automation,
-          memories,
+          memories: refreshedMemories,
           recentMessages: threadContext,
           plan,
           trainingInstructions,
           contactInstructions,
+          conversationSummary,
         });
         const rawReply = generated.replyText;
         const bubbles = plan.flirtyModeActive
@@ -403,13 +433,13 @@ async function processIncomingMessagePipeline(params: {
           : [rawReply.trim()].filter(Boolean);
         proposedReply = bubbles.join('\n');
 
-        if (generated.extractedMemory) {
-          const memId = `m-${crypto.randomUUID().slice(0, 8)}`;
-          db.prepare(`
-            INSERT INTO memories (id, contact_id, memory_type, content, source, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-          `).run(memId, contact.id, 'discussion', generated.extractedMemory, 'conversation', now, now);
+        for (const memItem of generated.extractedMemories || []) {
+          upsertMemoryForContact(contact.id, memItem.memoryType, memItem.content, 'conversation');
         }
+        if (generated.extractedMemory) {
+          upsertMemoryForContact(contact.id, 'discussion', generated.extractedMemory, 'conversation');
+        }
+        extractAndSaveMemoriesFromMessage(contact.id, proposedReply, 'ai');
 
         const outStatus: MessageRecord['status'] =
           plan.action === 'request_approval' ? 'pending_approval' : 'sent';
@@ -463,6 +493,9 @@ async function processIncomingMessagePipeline(params: {
           outgoingMessage = {
             id: `msg-${crypto.randomUUID().slice(0, 8)}`,
             contactId: contact.id,
+            accountTelegramId: contact.accountTelegramId || 'default',
+            conversationId: contact.conversationId || contact.telegramUserId,
+            direction: 'outgoing',
             sender: 'ai',
             content: proposedReply,
             messageType: plan.matchedVoiceClip ? 'voice' : 'text',
@@ -485,14 +518,18 @@ async function processIncomingMessagePipeline(params: {
 
           db.prepare(`
             INSERT INTO messages (
-              id, contact_id, sender, content, message_type, media_url, reply_to_message_id,
+              id, contact_id, account_telegram_id, conversation_id, direction,
+              sender, content, message_type, media_url, reply_to_message_id,
               status, decision_action, decision_reason, detected_language, matched_voice_id,
               matched_link_id, matched_product_id, telegram_message_id, read_status,
               processing_status, processing_error, reply_attempts, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           `).run(
             outgoingMessage.id,
             outgoingMessage.contactId,
+            outgoingMessage.accountTelegramId || 'default',
+            outgoingMessage.conversationId || contact.telegramUserId,
+            'outgoing',
             outgoingMessage.sender,
             outgoingMessage.content,
             outgoingMessage.messageType,
@@ -544,6 +581,20 @@ async function processIncomingMessagePipeline(params: {
   } else {
     markMessagesProcessingStatus(coveredIncomingIds, 'skipped', plan.reason, false);
     logActivity('ai_decision', 'info', `Decision Engine: ${plan.action} for ${contact.displayName} — ${plan.reason}`, contact.id);
+  }
+
+  refreshDeterministicConversationSummary(contact.id);
+  const fullMessages = listMessages(contact.id);
+  if (fullMessages.length >= 6) {
+    generateLlmConversationSummary({
+      contact,
+      messages: fullMessages,
+      memories: listMemoriesForContact(contact.id),
+      existingSummary: getConversationSummary(contact.id),
+      automation,
+    })
+      .then((sum) => upsertConversationSummary(sum))
+      .catch(() => {});
   }
 
   return {
@@ -616,7 +667,7 @@ async function processPendingMessagesSweep(options?: {
         ).run();
       }
 
-      const allMessages = listAllMessages();
+      const allMessages = listMessagesForAccount();
       const bursts = identifyUnansweredIncomingBursts(allMessages);
       const isLiveTelegram = mtprotoService.getStatus().connected;
 
@@ -687,36 +738,48 @@ mtprotoService.registerPendingSyncHandler(async () => {
 // Wire real MTProto incoming messages into the pipeline (queued per contact to keep natural spacing)
 mtprotoService.registerIncomingHandler(async (payload) => {
   const existing = db
-    .prepare('SELECT id FROM contacts WHERE telegram_user_id = ?')
-    .get(payload.telegramUserId) as { id: string } | undefined;
+    .prepare(
+      "SELECT id, automation_allowed, account_telegram_id FROM contacts WHERE telegram_user_id = ? AND account_telegram_id IN (?, 'default') ORDER BY CASE WHEN account_telegram_id = ? THEN 0 ELSE 1 END LIMIT 1"
+    )
+    .get(payload.telegramUserId, payload.accountTelegramId, payload.accountTelegramId) as
+    | { id: string; automation_allowed: number; account_telegram_id: string }
+    | undefined;
 
   let contactId = existing?.id;
+  let automationAllowed = existing ? Boolean(existing.automation_allowed) : payload.chatType === 'private';
+
   if (!contactId) {
     contactId = `c-${crypto.randomUUID().slice(0, 8)}`;
     db.prepare(`
       INSERT INTO contacts (
-        id, telegram_user_id, display_name, username, phone, relationship_category,
+        id, telegram_user_id, account_telegram_id, conversation_id, chat_type,
+        display_name, username, phone, relationship_category,
         language_override, automation_allowed, manual_takeover, custom_rule_action,
         reply_delay_seconds, promotional_opt_in, last_promoted_at, notes, last_message_at,
         flirty_mode_enabled, flirt_intensity, flirt_response_delay_seconds, flirt_updated_at,
         personality_mode, custom_personality_prompt, sales_mode_enabled, sales_product_instructions,
         sales_updated_at, avatar_url, online_status, last_seen_at, unread_count, last_message_preview
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       contactId,
       payload.telegramUserId,
+      payload.accountTelegramId,
+      payload.conversationId,
+      payload.chatType,
       payload.senderName,
       payload.senderUsername,
       'Hidden',
       'New Contact',
       'auto',
-      1,
+      automationAllowed ? 1 : 0,
       0,
       'auto',
       8,
       0,
       null,
-      'Auto-created from incoming MTProto private chat.',
+      payload.chatType === 'group'
+        ? 'Auto-created from incoming MTProto group chat (auto-reply disabled by default).'
+        : 'Auto-created from incoming MTProto private chat.',
       payload.createdAt || new Date().toISOString(),
       0,
       30,
@@ -736,22 +799,52 @@ mtprotoService.registerIncomingHandler(async (payload) => {
   } else {
     db.prepare(`
       UPDATE contacts SET
+        account_telegram_id = CASE WHEN account_telegram_id = 'default' THEN ? ELSE account_telegram_id END,
+        conversation_id = CASE WHEN COALESCE(conversation_id, '') = '' THEN ? ELSE conversation_id END,
+        chat_type = ?,
         display_name = ?,
         username = CASE WHEN ? != '' THEN ? ELSE username END,
         avatar_url = COALESCE(?, avatar_url),
         online_status = ?,
         last_seen_at = COALESCE(?, last_seen_at),
+        last_message_at = ?,
+        last_message_preview = ?,
         unread_count = COALESCE(unread_count, 0) + 1
       WHERE id = ?
     `).run(
+      payload.accountTelegramId,
+      payload.conversationId,
+      payload.chatType,
       payload.senderName,
       payload.senderUsername,
       payload.senderUsername,
       payload.avatarUrl,
       payload.onlineStatus,
       payload.lastSeenAt,
+      payload.createdAt || new Date().toISOString(),
+      payload.text.slice(0, 160),
       contactId
     );
+  }
+
+  // Group chats default to passive permanent history storage unless user enables automation on that group
+  if (payload.chatType === 'group' && !automationAllowed) {
+    upsertTelegramSyncedMessage({
+      contactId,
+      accountTelegramId: payload.accountTelegramId,
+      conversationId: payload.conversationId,
+      telegramMessageId: payload.telegramMessageId,
+      sender: 'contact',
+      content: payload.text,
+      messageType: payload.messageType,
+      mediaUrl: null,
+      status: 'received',
+      readStatus: 'unread',
+      processingStatus: 'skipped',
+      createdAt: payload.createdAt || new Date().toISOString(),
+    });
+    refreshDeterministicConversationSummary(contactId);
+    return;
   }
 
   const prevTask = contactPipelineQueues.get(contactId) || Promise.resolve();
@@ -798,14 +891,31 @@ app.post('/api/auth/logout', (req, res) => {
 });
 
 app.get('/api/dashboard', (_req, res) => {
-  const contacts = listContacts();
-  const messages = listMessages();
+  const scope = getActiveAccountScopeId();
+  const contacts = listContacts(scope);
+  const scopedMessages = listMessagesForAccount(scope);
   const promoHist = listPromotionHistory();
   const weekAgo = Date.now() - 1000 * 60 * 60 * 24 * 7;
 
-  const receivedCount = db.prepare("SELECT COUNT(*) as c FROM messages WHERE sender = 'contact'").get() as { c: number };
-  const sentCount = db.prepare("SELECT COUNT(*) as c FROM messages WHERE sender != 'contact' AND status = 'sent'").get() as { c: number };
-  const pendingCount = db.prepare("SELECT COUNT(*) as c FROM messages WHERE status = 'pending_approval'").get() as { c: number };
+  const receivedCount = scopedMessages.filter((m) => m.sender === 'contact').length;
+  const sentCount = scopedMessages.filter((m) => m.sender !== 'contact' && m.status === 'sent').length;
+  const pendingCount = scopedMessages.filter((m) => m.status === 'pending_approval').length;
+  const pendingQueueSql =
+    scope === 'default'
+      ? `
+        SELECT m.*, c.display_name as contact_name, c.relationship_category as relationship_category
+        FROM messages m
+        JOIN contacts c ON m.contact_id = c.id
+        WHERE m.status = 'pending_approval' AND c.account_telegram_id = 'default'
+        ORDER BY m.created_at DESC
+      `
+      : `
+        SELECT m.*, c.display_name as contact_name, c.relationship_category as relationship_category
+        FROM messages m
+        JOIN contacts c ON m.contact_id = c.id
+        WHERE m.status = 'pending_approval' AND c.account_telegram_id IN ('default', ?)
+        ORDER BY m.created_at DESC
+      `;
 
   res.json({
     telegram: mtprotoService.getStatus(),
@@ -814,22 +924,17 @@ app.get('/api/dashboard', (_req, res) => {
     metrics: {
       totalConversations: contacts.length,
       activeContacts: contacts.filter((c) => c.automationAllowed && !c.manualTakeover).length,
-      messagesReceived: receivedCount.c,
-      messagesSent: sentCount.c,
-      pendingApprovals: pendingCount.c,
+      messagesReceived: receivedCount,
+      messagesSent: sentCount,
+      pendingApprovals: pendingCount,
       weeklyPromotionsSent: promoHist.filter((p) => new Date(p.createdAt).getTime() >= weekAgo).length,
     },
     pendingSummary: getPendingQueueSummaryFromDb(),
-    recentMessages: messages.slice(0, 12),
-    pendingQueue: db
-      .prepare(`
-        SELECT m.*, c.display_name as contact_name, c.relationship_category as relationship_category
-        FROM messages m
-        JOIN contacts c ON m.contact_id = c.id
-        WHERE m.status = 'pending_approval'
-        ORDER BY m.created_at DESC
-      `)
-      .all(),
+    recentMessages: scopedMessages.slice(-12).reverse(),
+    pendingQueue:
+      scope === 'default'
+        ? db.prepare(pendingQueueSql).all()
+        : db.prepare(pendingQueueSql).all(scope),
     activityLogs: listActivityLogs(25),
     contacts,
     trainingInstructionsCount: listTrainingInstructions().filter((i) => i.active).length,
@@ -1090,7 +1195,7 @@ app.post('/api/telegram/reconnect', async (_req, res) => {
 
 app.post('/api/telegram/disconnect', async (req, res) => {
   try {
-    const revoke = req.body?.revokeSession !== false;
+    const revoke = Boolean(req.body?.revokeSession);
     const status = await mtprotoService.disconnect(revoke);
     res.json(status);
   } catch (err) {
@@ -1101,8 +1206,8 @@ app.post('/api/telegram/disconnect', async (req, res) => {
 app.post('/api/telegram/sync', async (req, res) => {
   try {
     const syncRes = await mtprotoService.syncDialogsAndHistory({
-      dialogLimit: typeof req.body?.dialogLimit === 'number' ? req.body.dialogLimit : 35,
-      messageLimit: typeof req.body?.messageLimit === 'number' ? req.body.messageLimit : 25,
+      dialogLimit: typeof req.body?.dialogLimit === 'number' ? req.body.dialogLimit : 50,
+      messageLimit: typeof req.body?.messageLimit === 'number' ? req.body.messageLimit : 40,
     });
     const sweepRes = await processPendingMessagesSweep({
       retryFailed: Boolean(req.body?.retryFailed),
@@ -1211,16 +1316,22 @@ app.post('/api/contacts', (req, res) => {
     return res.status(400).json({ error: 'Contact display name is required.' });
   }
   const id = `c-${crypto.randomUUID().slice(0, 8)}`;
+  const tgId = `tg_${Math.floor(1000000 + Math.random() * 8999999)}`;
+  const scope = getActiveAccountScopeId();
   const now = new Date().toISOString();
   db.prepare(`
     INSERT INTO contacts (
-      id, telegram_user_id, display_name, username, phone, relationship_category,
+      id, telegram_user_id, account_telegram_id, conversation_id, chat_type,
+      display_name, username, phone, relationship_category,
       language_override, automation_allowed, manual_takeover, custom_rule_action,
       reply_delay_seconds, promotional_opt_in, last_promoted_at, notes, last_message_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     id,
-    `tg_${Math.floor(1000000 + Math.random() * 8999999)}`,
+    tgId,
+    scope,
+    `private_${tgId}`,
+    'private',
     displayName.trim(),
     username?.trim() || '',
     phone?.trim() || '',
@@ -1489,7 +1600,65 @@ app.get('/api/contacts/:id/history', (req, res) => {
     messages: listMessages(contact.id),
     instructions: listContactAiInstructions(contact.id),
     memories: listMemoriesForContact(contact.id),
+    summary: getConversationSummary(contact.id),
   });
+});
+
+app.put('/api/contacts/:id/summary', (req, res) => {
+  const contact = getContactById(req.params.id);
+  if (!contact) return res.status(404).json({ error: 'Contact not found.' });
+  const existing = getConversationSummary(contact.id);
+  const messages = listMessages(contact.id);
+  const nextSummaryText = String(req.body?.summary ?? existing?.summary ?? '').trim();
+  const nextTopics = Array.isArray(req.body?.ongoingTopics)
+    ? req.body.ongoingTopics.map((t: unknown) => String(t).trim()).filter(Boolean).slice(0, 8)
+    : existing?.ongoingTopics || [];
+  const nextCommitments = Array.isArray(req.body?.openCommitments)
+    ? req.body.openCommitments.map((c: unknown) => String(c).trim()).filter(Boolean).slice(0, 8)
+    : existing?.openCommitments || [];
+
+  const updated: ConversationSummaryRecord = upsertConversationSummary({
+    contactId: contact.id,
+    summary: nextSummaryText,
+    ongoingTopics: nextTopics,
+    openCommitments: nextCommitments,
+    lastSummarizedMessageId:
+      existing?.lastSummarizedMessageId || messages[messages.length - 1]?.id || null,
+    summarizedMessageCount: existing?.summarizedMessageCount ?? messages.length,
+    updatedAt: new Date().toISOString(),
+  });
+  logActivity('training', 'info', `Updated rolling conversation summary for ${contact.displayName}.`, contact.id);
+  res.json(updated);
+});
+
+app.delete('/api/contacts/:id/summary', (req, res) => {
+  const contact = getContactById(req.params.id);
+  if (!contact) return res.status(404).json({ error: 'Contact not found.' });
+  db.prepare('DELETE FROM conversation_summaries WHERE contact_id = ?').run(contact.id);
+  logActivity('training', 'info', `Cleared conversation summary for ${contact.displayName}.`, contact.id);
+  res.json({ ok: true });
+});
+
+app.post('/api/contacts/:id/summary/refresh', async (req, res) => {
+  try {
+    const contact = getContactById(req.params.id);
+    if (!contact) return res.status(404).json({ error: 'Contact not found.' });
+    const messages = listMessages(contact.id);
+    const memories = listMemoriesForContact(contact.id);
+    const existing = getConversationSummary(contact.id);
+    const automation = getAutomationConfig();
+    const generated = await generateLlmConversationSummary({
+      contact,
+      messages,
+      memories,
+      existingSummary: existing,
+      automation,
+    });
+    const saved = upsertConversationSummary(generated);
+    res.json(saved);
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message });
+  }
 });
 
 app.get('/api/contacts/:id/memories', (req, res) => {
@@ -1731,7 +1900,25 @@ app.get('/api/conversations/:contactId', (req, res) => {
     messages: listMessages(contact.id),
     memories: listMemoriesForContact(contact.id),
     instructions: listContactAiInstructions(contact.id),
+    summary: getConversationSummary(contact.id),
   });
+});
+
+app.post('/api/conversations/:contactId/sync-older', async (req, res) => {
+  try {
+    const contact = getContactById(req.params.contactId);
+    if (!contact) return res.status(404).json({ error: 'Contact not found.' });
+    const limit = typeof req.body?.limit === 'number' ? req.body.limit : 50;
+    const syncResult = await mtprotoService.syncOlderMessagesForContact(contact.id, limit);
+    res.json({
+      syncResult,
+      messages: listMessages(contact.id),
+      summary: getConversationSummary(contact.id),
+      memories: listMemoriesForContact(contact.id),
+    });
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message });
+  }
 });
 
 app.post('/api/conversations/:contactId/mark-read', (req, res) => {
@@ -1760,14 +1947,18 @@ app.post('/api/conversations/:contactId/manual-reply', async (req, res) => {
     }
     db.prepare(`
       INSERT INTO messages (
-        id, contact_id, sender, content, message_type, media_url, reply_to_message_id,
+        id, contact_id, account_telegram_id, conversation_id, direction,
+        sender, content, message_type, media_url, reply_to_message_id,
         status, decision_action, decision_reason, detected_language, matched_voice_id,
         matched_link_id, matched_product_id, telegram_message_id, read_status,
         processing_status, processing_error, reply_attempts, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       msgId,
       contact.id,
+      contact.accountTelegramId || 'default',
+      contact.conversationId || contact.telegramUserId,
+      'outgoing',
       'owner',
       content,
       'text',
@@ -1793,6 +1984,8 @@ app.post('/api/conversations/:contactId/manual-reply', async (req, res) => {
       content.slice(0, 160),
       contact.id
     );
+    extractAndSaveMemoriesFromMessage(contact.id, content, 'owner');
+    refreshDeterministicConversationSummary(contact.id);
     logActivity('telegram', 'info', `Owner sent manual reply to ${contact.displayName}.`, contact.id);
     res.json(listMessages(contact.id));
   } catch (err) {
@@ -1822,7 +2015,7 @@ app.post('/api/messages/:id/approve', async (req, res) => {
       sentTgMsgId = sendRes.telegramMessageId;
     }
 
-    db.prepare("UPDATE messages SET content = ?, status = 'sent', processing_status = 'replied', telegram_message_id = COALESCE(?, telegram_message_id) WHERE id = ?").run(
+    db.prepare("UPDATE messages SET content = ?, status = 'sent', processing_status = 'replied', direction = 'outgoing', telegram_message_id = COALESCE(?, telegram_message_id) WHERE id = ?").run(
       editedContent,
       sentTgMsgId,
       req.params.id
@@ -1833,6 +2026,8 @@ app.post('/api/messages/:id/approve', async (req, res) => {
         editedContent.slice(0, 160),
         contact.id
       );
+      extractAndSaveMemoriesFromMessage(contact.id, editedContent, 'ai');
+      refreshDeterministicConversationSummary(contact.id);
     }
 
     if (saveAsTraining && contact) {
@@ -1885,6 +2080,24 @@ app.post('/api/conversations/:contactId/simulate', async (req, res) => {
     res.json(result);
   } catch (err) {
     res.status(400).json({ error: (err as Error).message });
+  }
+});
+
+// Database Backups & Persistent Storage Diagnostics
+app.get('/api/database/backups', (_req, res) => {
+  res.json(getDatabaseStorageInfo());
+});
+
+app.post('/api/database/backup', (_req, res) => {
+  try {
+    const backup = createDatabaseBackup('manual');
+    logActivity('security', 'info', `Created manual SQLite database backup: ${backup.filename}.`);
+    res.json({
+      backup,
+      storage: getDatabaseStorageInfo(),
+    });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
   }
 });
 
@@ -1950,7 +2163,13 @@ async function startServer() {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`Received ${signal}, shutting down gracefully...`);
+    stopPeriodicDatabaseBackups();
     const closeDbSafely = () => {
+      try {
+        createDatabaseBackup('shutdown');
+      } catch {
+        // Best-effort snapshot on shutdown
+      }
       try {
         db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
         db.close();

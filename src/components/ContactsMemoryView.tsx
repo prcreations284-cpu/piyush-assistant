@@ -1,8 +1,9 @@
 import React from 'react';
-import { Edit3, Plus, Save, Trash2, UserPlus } from 'lucide-react';
+import { Edit3, Plus, RefreshCw, Save, Trash2, UserPlus } from 'lucide-react';
 import { api } from '../api/client';
 import type {
   ContactRecord,
+  ConversationSummaryRecord,
   DecisionAction,
   LanguagePreference,
   MemoryItem,
@@ -42,6 +43,11 @@ export const ContactsMemoryView: React.FC<ContactsMemoryViewProps> = ({
   const [selectedId, setSelectedId] = React.useState<string>(contacts[0]?.id || '');
   const [search, setSearch] = React.useState('');
   const [memories, setMemories] = React.useState<MemoryItem[]>([]);
+  const [summaryRecord, setSummaryRecord] = React.useState<ConversationSummaryRecord | null>(null);
+  const [editingSummary, setEditingSummary] = React.useState(false);
+  const [summaryDraft, setSummaryDraft] = React.useState('');
+  const [commitmentsDraft, setCommitmentsDraft] = React.useState('');
+  const [summaryBusy, setSummaryBusy] = React.useState(false);
   const [newMemType, setNewMemType] = React.useState<MemoryItem['memoryType']>('preference');
   const [newMemContent, setNewMemContent] = React.useState('');
   const [editingMemId, setEditingMemId] = React.useState<string | null>(null);
@@ -63,10 +69,20 @@ export const ContactsMemoryView: React.FC<ContactsMemoryViewProps> = ({
   }, [contacts, selectedContact]);
 
   React.useEffect(() => {
+    setEditingSummary(false);
     if (selectedContact) {
-      api.getMemories(selectedContact.id).then(setMemories).catch((err) => setError((err as Error).message));
+      api
+        .getContactHistory(selectedContact.id)
+        .then((res) => {
+          setMemories(res.memories);
+          setSummaryRecord(res.summary ?? null);
+          setSummaryDraft(res.summary?.summary || '');
+          setCommitmentsDraft((res.summary?.openCommitments || []).join('\n'));
+        })
+        .catch((err) => setError((err as Error).message));
     } else {
       setMemories([]);
+      setSummaryRecord(null);
     }
   }, [selectedContact?.id]);
 
@@ -142,6 +158,60 @@ export const ContactsMemoryView: React.FC<ContactsMemoryViewProps> = ({
       setMemories(updated);
     } catch (err) {
       setError((err as Error).message);
+    }
+  };
+
+  const handleSaveSummary = async () => {
+    if (!selectedContact) return;
+    setSummaryBusy(true);
+    setError(null);
+    try {
+      const updated = await api.updateContactSummary(selectedContact.id, {
+        summary: summaryDraft,
+        openCommitments: commitmentsDraft
+          .split('\n')
+          .map((line) => line.trim())
+          .filter(Boolean),
+      });
+      setSummaryRecord(updated);
+      setEditingSummary(false);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSummaryBusy(false);
+    }
+  };
+
+  const handleRefreshSummary = async () => {
+    if (!selectedContact) return;
+    setSummaryBusy(true);
+    setError(null);
+    try {
+      const updated = await api.refreshContactSummary(selectedContact.id);
+      setSummaryRecord(updated);
+      setSummaryDraft(updated.summary);
+      setCommitmentsDraft((updated.openCommitments || []).join('\n'));
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSummaryBusy(false);
+    }
+  };
+
+  const handleClearSummary = async () => {
+    if (!selectedContact) return;
+    setSummaryBusy(true);
+    setError(null);
+    try {
+      await api.deleteContactSummary(selectedContact.id);
+      setSummaryRecord(null);
+      setSummaryDraft('');
+      setCommitmentsDraft('');
+      setEditingSummary(false);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSummaryBusy(false);
     }
   };
 
@@ -390,6 +460,107 @@ export const ContactsMemoryView: React.FC<ContactsMemoryViewProps> = ({
                 <span>Eligible for Weekly Product Promotions</span>
               </label>
             </div>
+          </section>
+
+          {/* Rolling Conversation Summary & Open Commitments */}
+          <section className="rounded-xl border border-slate-200 bg-white p-6 space-y-4 dark:border-slate-800 dark:bg-slate-900">
+            <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-200 pb-3 dark:border-slate-800">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                  Rolling Conversation Summary — {selectedContact.displayName}
+                </h3>
+                <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                  Injected automatically into AI replies so ongoing topics and promises survive disconnects or restarts.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={summaryBusy}
+                  onClick={handleRefreshSummary}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${summaryBusy ? 'animate-spin' : ''}`} />
+                  <span>Refresh Summary</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSummaryDraft(summaryRecord?.summary || '');
+                    setCommitmentsDraft((summaryRecord?.openCommitments || []).join('\n'));
+                    setEditingSummary(!editingSummary);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  <Edit3 className="h-3.5 w-3.5" />
+                  <span>{editingSummary ? 'Cancel' : 'Edit Summary'}</span>
+                </button>
+                {summaryRecord && (
+                  <button
+                    type="button"
+                    disabled={summaryBusy}
+                    onClick={handleClearSummary}
+                    className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-white px-2.5 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-50"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    <span>Clear</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {editingSummary ? (
+              <div className="space-y-3">
+                <div>
+                  <label htmlFor="summary-draft" className="block text-xs font-medium text-slate-700">
+                    Summary
+                  </label>
+                  <textarea
+                    id="summary-draft"
+                    rows={3}
+                    value={summaryDraft}
+                    onChange={(e) => setSummaryDraft(e.target.value)}
+                    placeholder={`Summarize ongoing conversation context with ${selectedContact.displayName}...`}
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="commitments-draft" className="block text-xs font-medium text-slate-700">
+                    Open Commitments (one per line)
+                  </label>
+                  <textarea
+                    id="commitments-draft"
+                    rows={2}
+                    value={commitmentsDraft}
+                    onChange={(e) => setCommitmentsDraft(e.target.value)}
+                    placeholder="e.g. Promised to send Vitamin C Serum details tomorrow"
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                  />
+                </div>
+                <button
+                  type="button"
+                  disabled={summaryBusy}
+                  onClick={handleSaveSummary}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+                >
+                  <Save className="h-3.5 w-3.5" />
+                  <span>Save Summary</span>
+                </button>
+              </div>
+            ) : summaryRecord && summaryRecord.summary ? (
+              <div className="space-y-2 text-xs text-slate-700">
+                <p className="leading-relaxed text-sm text-slate-900 dark:text-white">{summaryRecord.summary}</p>
+                {summaryRecord.openCommitments.length > 0 && (
+                  <p className="text-slate-600">
+                    <strong>Open Commitments:</strong> {summaryRecord.openCommitments.join(' · ')}
+                  </p>
+                )}
+              </div>
+            ) : (
+              <p className="text-xs text-slate-500">
+                No conversation summary generated yet. Click Refresh Summary or send/sync messages to build one automatically.
+              </p>
+            )}
           </section>
 
           {/* Isolated Per-Contact Memory Engine */}

@@ -57,6 +57,9 @@ const baseAutomation: AutomationConfig = {
 const baseContact: ContactRecord = {
   id: 'c-1',
   telegramUserId: 'tg_123',
+  accountTelegramId: 'acct_1',
+  conversationId: 'private_tg_123',
+  chatType: 'private',
   displayName: 'Rohan',
   username: '@rohan',
   phone: '',

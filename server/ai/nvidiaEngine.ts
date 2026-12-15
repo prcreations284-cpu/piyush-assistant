@@ -6,11 +6,17 @@ import {
 } from '../engine/promptBuilder.ts';
 import { parseContactGuideChatFallback } from '../engine/contactGuide.ts';
 import type { PreEvaluationPlan } from '../engine/decisionEngine.ts';
+import {
+  buildDeterministicConversationSummary,
+  findRelevantOlderMessages,
+  type ExtractedMemoryCandidate,
+} from '../engine/memoryEngine.ts';
 import type {
   AutomationConfig,
   ContactAiGuideMessage,
   ContactAiInstruction,
   ContactRecord,
+  ConversationSummaryRecord,
   MemoryItem,
   MessageRecord,
   PersonalityConfig,
@@ -251,17 +257,44 @@ export interface GenerateReplyContext {
   plan: PreEvaluationPlan;
   trainingInstructions?: TrainingInstruction[];
   contactInstructions?: ContactAiInstruction[];
+  conversationSummary?: ConversationSummaryRecord | null;
 }
 
 export async function generatePersonalAiReply(
   ctx: GenerateReplyContext
-): Promise<{ replyText: string; extractedMemory: string | null }> {
-  const { contact, personality, automation, memories, recentMessages, plan, incomingText } = ctx;
+): Promise<{
+  replyText: string;
+  extractedMemory: string | null;
+  extractedMemories: ExtractedMemoryCandidate[];
+}> {
+  const {
+    contact,
+    personality,
+    automation,
+    memories,
+    recentMessages: allMessages,
+    plan,
+    incomingText,
+    conversationSummary = null,
+  } = ctx;
+
+  const { recentMessages, recalledOlderMessages } = findRelevantOlderMessages(
+    allMessages,
+    incomingText,
+    24,
+    8
+  );
+
+  const recalledBlock =
+    recalledOlderMessages.length > 0
+      ? `EARLIER RELEVANT HISTORY WITH ${contact.displayName}:\n${recalledOlderMessages
+          .map((m) => `[${m.createdAt.slice(0, 10)}] ${m.sender.toUpperCase()}: ${m.content}`)
+          .join('\n')}\n\n`
+      : '';
 
   const historyBlock =
     recentMessages.length > 0
       ? recentMessages
-          .slice(-8)
           .map((m) => `${m.sender.toUpperCase()}: ${m.content}`)
           .join('\n')
       : 'No prior messages in thread.';
@@ -281,10 +314,12 @@ export async function generatePersonalAiReply(
     contactInstructions: ctx.contactInstructions || [],
     recentMessages,
     emojiAllowedThisTurn,
+    conversationSummary,
+    recalledOlderMessages,
   });
 
   const prompt = `
-RECENT CONVERSATION HISTORY WITH ${contact.displayName}:
+${recalledBlock}RECENT CONVERSATION HISTORY WITH ${contact.displayName} (last ${recentMessages.length} messages):
 ${historyBlock}
 
 NEW INCOMING TELEGRAM MESSAGE:
@@ -292,7 +327,7 @@ NEW INCOMING TELEGRAM MESSAGE:
 
 Detected Intent: ${plan.intent} | Emotional Context: ${plan.emotionalContext} | Language: ${plan.detectedLanguage}
 
-Generate the exact replyText to send (or present for approval), and optionally extract ONE concise new factual memory worth remembering about ${contact.displayName} in extractedMemory (or empty string if none). Return JSON only.
+Generate the exact replyText continuing naturally from prior context and commitments, and extract any new long-term facts (birthday, name, city, preferences, product interests/declines, promises) into extractedMemories (plus concise extractedMemory if relevant). Return JSON only.
 `.trim();
 
   const rawText = await callNvidiaChat({
@@ -326,10 +361,97 @@ Generate the exact replyText to send (or present for approval), and optionally e
       ? parsed.extractedMemory.trim()
       : null;
 
+  const allowedMemTypes = new Set<MemoryItem['memoryType']>([
+    'hobby',
+    'interest',
+    'topic',
+    'preference',
+    'discussion',
+    'pending_question',
+    'personal_detail',
+    'product_interest',
+  ]);
+  const rawMemArray = parsed && Array.isArray(parsed.extractedMemories) ? parsed.extractedMemories : [];
+  const extractedMemories: ExtractedMemoryCandidate[] = rawMemArray
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item) => ({
+      memoryType: allowedMemTypes.has(String(item.memoryType) as MemoryItem['memoryType'])
+        ? (String(item.memoryType) as MemoryItem['memoryType'])
+        : 'discussion',
+      content: String(item.content || '').trim().slice(0, 220),
+    }))
+    .filter((item) => item.content.length >= 4);
+
   return {
     replyText,
     extractedMemory,
+    extractedMemories,
   };
+}
+
+export async function generateLlmConversationSummary(params: {
+  contact: ContactRecord;
+  messages: MessageRecord[];
+  memories: MemoryItem[];
+  existingSummary: ConversationSummaryRecord | null;
+  automation: AutomationConfig;
+}): Promise<ConversationSummaryRecord> {
+  const deterministic = buildDeterministicConversationSummary({
+    contact: params.contact,
+    messages: params.messages,
+    memories: params.memories,
+    existingSummary: params.existingSummary,
+  });
+
+  const apiKey = getNvidiaApiKey();
+  if (!apiKey || params.messages.length < 4) {
+    return deterministic;
+  }
+
+  const snippet = params.messages
+    .slice(-30)
+    .map((m) => `${m.sender.toUpperCase()}: ${m.content}`)
+    .join('\n');
+
+  const prompt = `Summarize the ongoing relationship & conversation history with "${params.contact.displayName}" (${params.contact.relationshipCategory}) so an assistant seamlessly remembers everything after a restart.
+Existing summary: ${params.existingSummary?.summary || 'None'}
+Stored memories: ${params.memories.slice(0, 12).map((m) => `[${m.memoryType}] ${m.content}`).join('; ') || 'None'}
+Recent messages:
+${snippet}
+
+Return JSON only:
+{
+  "summary": "2-3 concise sentences capturing personal facts, interests/declines, and current relationship context",
+  "ongoingTopics": ["short topic 1", "short topic 2"],
+  "openCommitments": ["any pending question or promised follow-up"]
+}`;
+
+  try {
+    const raw = await callNvidiaChat({
+      baseUrl: params.automation.aiBaseUrl,
+      model: params.automation.activeAiModel,
+      messages: [{ role: 'user', content: prompt }],
+      temperature: 0.25,
+      maxTokens: 600,
+      timeoutMs: 14_000,
+    });
+    const parsed = extractJsonObject(raw);
+    if (parsed && typeof parsed.summary === 'string' && parsed.summary.trim().length >= 12) {
+      return {
+        ...deterministic,
+        summary: parsed.summary.trim().slice(0, 900),
+        ongoingTopics: Array.isArray(parsed.ongoingTopics)
+          ? parsed.ongoingTopics.map((t) => String(t).trim()).filter(Boolean).slice(0, 5)
+          : deterministic.ongoingTopics,
+        openCommitments: Array.isArray(parsed.openCommitments)
+          ? parsed.openCommitments.map((c) => String(c).trim()).filter(Boolean).slice(0, 5)
+          : deterministic.openCommitments,
+      };
+    }
+  } catch {
+    // Graceful fallback to deterministic summary
+  }
+  return deterministic;
 }
 
 export async function runConversationalTrainingTurn(params: {

@@ -3,6 +3,7 @@ import {
   ArrowRight,
   Check,
   Clock,
+  Database,
   MessageCircle,
   RefreshCw,
   ShieldAlert,
@@ -11,7 +12,8 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
-import type { DashboardPayload, NavSection } from '../types';
+import { api } from '../api/client';
+import type { DashboardPayload, DatabaseStorageInfo, NavSection } from '../types';
 
 interface OverviewDashboardProps {
   data: DashboardPayload;
@@ -45,6 +47,31 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
   const [syncing, setSyncing] = React.useState(false);
   const [syncNotice, setSyncNotice] = React.useState<string | null>(null);
   const [actionError, setActionError] = React.useState<string | null>(null);
+  const [storageInfo, setStorageInfo] = React.useState<DatabaseStorageInfo | null>(null);
+  const [backingUp, setBackingUp] = React.useState(false);
+  const [backupNotice, setBackupNotice] = React.useState<string | null>(null);
+
+  React.useEffect(() => {
+    api
+      .getDatabaseStorageInfo()
+      .then(setStorageInfo)
+      .catch(() => {});
+  }, [metrics.messagesReceived, metrics.messagesSent]);
+
+  const handleBackupNow = async () => {
+    setBackingUp(true);
+    setBackupNotice(null);
+    setActionError(null);
+    try {
+      const res = await api.createDatabaseBackup();
+      setStorageInfo(res.storage);
+      setBackupNotice(`Snapshot saved: ${res.backup.filename}`);
+    } catch (err) {
+      setActionError((err as Error).message);
+    } finally {
+      setBackingUp(false);
+    }
+  };
 
   const summary = pendingSummary || {
     pendingMessages: metrics.pendingApprovals,
@@ -302,6 +329,57 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
           </div>
         )}
       </section>
+
+      {/* Persistent SQLite Memory & Backups */}
+      {storageInfo && (
+        <section aria-label="Persistent SQLite storage and backups" className="rounded-xl border border-slate-200 bg-white p-5 space-y-3">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <Database className="mt-0.5 h-4 w-4 shrink-0 text-blue-600" />
+              <div className="min-w-0">
+                <h2 className="text-sm font-semibold text-slate-900">
+                  Permanent Conversation Memory &amp; SQLite Backups
+                </h2>
+                <p className="text-xs text-slate-500 truncate">
+                  Stored permanently in <span className="font-mono text-slate-700">{storageInfo.dbPath}</span>
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={backingUp}
+              onClick={handleBackupNow}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              <Database className="h-3.5 w-3.5" />
+              <span>{backingUp ? 'Backing up...' : 'Backup Database Now'}</span>
+            </button>
+          </div>
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-slate-100 pt-3 text-xs text-slate-600 tabular-nums">
+            <span>Contacts: <strong className="font-mono text-slate-900">{storageInfo.totalContacts}</strong></span>
+            <span>Messages: <strong className="font-mono text-slate-900">{storageInfo.totalMessages}</strong></span>
+            <span>Long-Term Memories: <strong className="font-mono text-slate-900">{storageInfo.totalMemories}</strong></span>
+            <span>Summaries: <strong className="font-mono text-slate-900">{storageInfo.totalSummaries}</strong></span>
+            <span>Backups Retained: <strong className="font-mono text-slate-900">{storageInfo.backups.length}</strong></span>
+            {storageInfo.backups[0] && (
+              <span>
+                Latest Snapshot:{' '}
+                <strong className="font-mono text-slate-900">
+                  {new Date(storageInfo.backups[0].createdAt).toLocaleTimeString([], {
+                    hour: '2-digit',
+                    minute: '2-digit',
+                  })}
+                </strong>
+              </span>
+            )}
+          </div>
+          {backupNotice && (
+            <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs text-emerald-800">
+              {backupNotice}
+            </div>
+          )}
+        </section>
+      )}
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         {/* Pending Approvals & Recent Conversations */}

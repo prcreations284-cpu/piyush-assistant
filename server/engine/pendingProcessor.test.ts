@@ -9,10 +9,14 @@ import {
 import type { ContactRecord, MessageRecord } from '../types.ts';
 
 function makeMsg(overrides: Partial<MessageRecord>): MessageRecord {
+  const sender = overrides.sender || 'contact';
   return {
     id: overrides.id || 'm-1',
     contactId: overrides.contactId || 'c-1',
-    sender: overrides.sender || 'contact',
+    accountTelegramId: overrides.accountTelegramId || 'acct_1',
+    conversationId: overrides.conversationId || 'private_tg_1',
+    sender,
+    direction: overrides.direction || (sender === 'contact' ? 'incoming' : 'outgoing'),
     content: overrides.content || 'Hello',
     messageType: 'text',
     mediaUrl: null,
@@ -37,6 +41,9 @@ function makeContact(overrides: Partial<ContactRecord>): ContactRecord {
   return {
     id: overrides.id || 'c-1',
     telegramUserId: 'tg_1',
+    accountTelegramId: 'acct_1',
+    conversationId: 'private_tg_1',
+    chatType: 'private',
     displayName: 'Rohan',
     username: '@rohan',
     phone: '',

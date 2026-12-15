@@ -60,6 +60,9 @@ export interface AutomationConfig {
 export interface ContactRecord {
   id: string;
   telegramUserId: string;
+  accountTelegramId: string;
+  conversationId: string;
+  chatType: 'private' | 'group';
   displayName: string;
   username: string;
   phone: string;
@@ -202,6 +205,9 @@ export interface PromotionHistoryItem {
 export interface MessageRecord {
   id: string;
   contactId: string;
+  accountTelegramId: string;
+  conversationId: string;
+  direction: 'incoming' | 'outgoing';
   sender: 'contact' | 'owner' | 'ai';
   content: string;
   messageType: 'text' | 'voice' | 'image' | 'document' | 'forwarded';
@@ -234,6 +240,7 @@ export interface ActivityLog {
 export interface TelegramAccountStatus {
   connected: boolean;
   authStep: 'disconnected' | 'awaiting_code' | 'awaiting_password' | 'connected';
+  accountTelegramId: string | null;
   phoneMasked: string | null;
   accountDisplayName: string | null;
   accountUsername: string | null;
@@ -333,6 +340,22 @@ export interface TelegramSyncResult {
   queuedPendingApproval: number;
   failedReplies: number;
   floodWaitSeconds: number | null;
+}
+
+export interface ConversationSummaryRecord {
+  contactId: string;
+  summary: string;
+  ongoingTopics: string[];
+  openCommitments: string[];
+  lastSummarizedMessageId: string | null;
+  summarizedMessageCount: number;
+  updatedAt: string;
+}
+
+export interface DatabaseBackupInfo {
+  filename: string;
+  sizeBytes: number;
+  createdAt: string;
 }
 
 

@@ -1,7 +1,13 @@
 import React from 'react';
-import { History, Search, X } from 'lucide-react';
+import { History, RefreshCw, Search, X } from 'lucide-react';
 import { api } from '../api/client';
-import type { ContactAiInstruction, ContactRecord, MemoryItem, MessageRecord } from '../types';
+import type {
+  ContactAiInstruction,
+  ContactRecord,
+  ConversationSummaryRecord,
+  MemoryItem,
+  MessageRecord,
+} from '../types';
 
 interface ContactHistoryModalProps {
   contact: ContactRecord;
@@ -19,9 +25,12 @@ export const ContactHistoryModal: React.FC<ContactHistoryModalProps> = ({
   const [messages, setMessages] = React.useState<MessageRecord[]>([]);
   const [instructions, setInstructions] = React.useState<ContactAiInstruction[]>([]);
   const [memories, setMemories] = React.useState<MemoryItem[]>([]);
+  const [summary, setSummary] = React.useState<ConversationSummaryRecord | null>(null);
   const [filter, setFilter] = React.useState<HistoryFilter>('all');
   const [search, setSearch] = React.useState('');
   const [loading, setLoading] = React.useState(true);
+  const [loadingOlder, setLoadingOlder] = React.useState(false);
+  const [syncNote, setSyncNote] = React.useState<string | null>(null);
   const [error, setError] = React.useState<string | null>(null);
 
   React.useEffect(() => {
@@ -32,11 +41,35 @@ export const ContactHistoryModal: React.FC<ContactHistoryModalProps> = ({
         setMessages(res.messages);
         setInstructions(res.instructions);
         setMemories(res.memories);
+        setSummary(res.summary ?? null);
         setError(null);
       })
       .catch((err) => setError((err as Error).message))
       .finally(() => setLoading(false));
   }, [contact.id]);
+
+  const handleLoadOlder = async () => {
+    setLoadingOlder(true);
+    setSyncNote(null);
+    setError(null);
+    try {
+      const res = await api.syncOlderMessages(contact.id, 50);
+      setMessages(res.messages);
+      setMemories(res.memories);
+      setSummary(res.summary);
+      setSyncNote(
+        res.syncResult.floodWaitSeconds
+          ? `Telegram FloodWait active (${res.syncResult.floodWaitSeconds}s).`
+          : res.syncResult.syncedMessages > 0
+            ? `Fetched ${res.syncResult.syncedMessages} older message(s) into permanent SQLite history.`
+            : 'All available Telegram history for this chat is already stored.'
+      );
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setLoadingOlder(false);
+    }
+  };
 
   const filtered = messages.filter((m) => {
     if (filter === 'contact' && m.sender !== 'contact') return false;
@@ -80,14 +113,25 @@ export const ContactHistoryModal: React.FC<ContactHistoryModalProps> = ({
               <span>{memories.length} isolated memories</span>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close Chat History"
-            className="rounded-lg border border-slate-200 p-1.5 text-slate-500 hover:bg-slate-50 hover:text-slate-900 shrink-0"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={loadingOlder}
+              onClick={handleLoadOlder}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loadingOlder ? 'animate-spin' : ''}`} />
+              <span>{loadingOlder ? 'Loading...' : 'Load Older from Telegram'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close Chat History"
+              className="rounded-lg border border-slate-200 p-1.5 text-slate-500 hover:bg-slate-50 hover:text-slate-900 shrink-0"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
 
         {/* Search & Filters */}
@@ -129,6 +173,24 @@ export const ContactHistoryModal: React.FC<ContactHistoryModalProps> = ({
             />
           </div>
         </div>
+
+        {summary && summary.summary && (
+          <div className="border-b border-slate-200 bg-blue-50/40 px-5 py-3 text-xs text-slate-700 space-y-1">
+            <div className="font-semibold text-slate-900">Rolling Conversation Summary</div>
+            <p className="leading-relaxed">{summary.summary}</p>
+            {summary.openCommitments.length > 0 && (
+              <p className="text-slate-600">
+                <strong>Open Commitments:</strong> {summary.openCommitments.join(' · ')}
+              </p>
+            )}
+          </div>
+        )}
+
+        {syncNote && (
+          <div className="border-b border-slate-200 bg-slate-50 px-5 py-2 text-xs text-slate-700">
+            {syncNote}
+          </div>
+        )}
 
         {error && (
           <div role="alert" className="border-b border-red-200 bg-red-50 px-5 py-2.5 text-xs text-red-800">

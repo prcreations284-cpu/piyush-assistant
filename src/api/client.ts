@@ -3,7 +3,10 @@ import type {
   ContactAiGuideMessage,
   ContactAiInstruction,
   ContactRecord,
+  ConversationSummaryRecord,
   DashboardPayload,
+  DatabaseBackupInfo,
+  DatabaseStorageInfo,
   LinkResource,
   MemoryItem,
   MessageRecord,
@@ -421,7 +424,7 @@ export const api = {
     request<TelegramAccountStatus>('/api/telegram/reconnect', {
       method: 'POST',
     }),
-  disconnectTelegram: (revokeSession = true) =>
+  disconnectTelegram: (revokeSession = false) =>
     request<TelegramAccountStatus>('/api/telegram/disconnect', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -784,16 +787,84 @@ export const api = {
       messages: MessageRecord[];
       instructions: ContactAiInstruction[];
       memories: MemoryItem[];
+      summary?: ConversationSummaryRecord | null;
     }>(`/api/contacts/${contactId}/history`, undefined, () => {
       const s = loadStaticStore();
       const contact = requireFallbackContact(s.contacts, contactId);
+      const summary = (s.summaries || []).find((sum) => sum.contactId === contact.id) || null;
       return {
         contact,
         messages: s.messages.filter((m) => m.contactId === contact.id),
         instructions: (s.contactAiInstructions || []).filter((i) => i.contactId === contact.id),
         memories: s.memories.filter((m) => m.contactId === contact.id),
+        summary,
       };
     }),
+
+  updateContactSummary: (
+    contactId: string,
+    patch: { summary?: string; ongoingTopics?: string[]; openCommitments?: string[] }
+  ) =>
+    request<ConversationSummaryRecord>(
+      `/api/contacts/${contactId}/summary`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      },
+      () => {
+        const s = loadStaticStore();
+        const existing = (s.summaries || []).find((sum) => sum.contactId === contactId);
+        const next: ConversationSummaryRecord = {
+          contactId,
+          summary: String(patch.summary ?? existing?.summary ?? '').trim(),
+          ongoingTopics: patch.ongoingTopics ?? existing?.ongoingTopics ?? [],
+          openCommitments: patch.openCommitments ?? existing?.openCommitments ?? [],
+          lastSummarizedMessageId: existing?.lastSummarizedMessageId ?? null,
+          summarizedMessageCount:
+            existing?.summarizedMessageCount ??
+            s.messages.filter((m) => m.contactId === contactId).length,
+          updatedAt: new Date().toISOString(),
+        };
+        s.summaries = [...(s.summaries || []).filter((sum) => sum.contactId !== contactId), next];
+        saveStaticStore(s);
+        return next;
+      }
+    ),
+
+  deleteContactSummary: (contactId: string) =>
+    request<{ ok: boolean }>(`/api/contacts/${contactId}/summary`, { method: 'DELETE' }, () => {
+      const s = loadStaticStore();
+      s.summaries = (s.summaries || []).filter((sum) => sum.contactId !== contactId);
+      saveStaticStore(s);
+      return { ok: true };
+    }),
+
+  refreshContactSummary: (contactId: string) =>
+    request<ConversationSummaryRecord>(
+      `/api/contacts/${contactId}/summary/refresh`,
+      { method: 'POST' },
+      () => {
+        const s = loadStaticStore();
+        const msgs = s.messages.filter((m) => m.contactId === contactId);
+        const mems = s.memories.filter((m) => m.contactId === contactId);
+        const next: ConversationSummaryRecord = {
+          contactId,
+          summary:
+            msgs.length > 0
+              ? `Recent messages (${msgs.length}) stored locally. Key memories: ${mems.map((m) => m.content).join('; ') || 'None yet'}.`
+              : 'No messages recorded yet.',
+          ongoingTopics: [],
+          openCommitments: [],
+          lastSummarizedMessageId: msgs[msgs.length - 1]?.id ?? null,
+          summarizedMessageCount: msgs.length,
+          updatedAt: new Date().toISOString(),
+        };
+        s.summaries = [...(s.summaries || []).filter((sum) => sum.contactId !== contactId), next];
+        saveStaticStore(s);
+        return next;
+      }
+    ),
 
   getMemories: (contactId: string) =>
     request<MemoryItem[]>(
@@ -1003,6 +1074,7 @@ export const api = {
       messages: MessageRecord[];
       memories: MemoryItem[];
       instructions?: ContactAiInstruction[];
+      summary?: ConversationSummaryRecord | null;
     }>(`/api/conversations/${contactId}${markRead ? '?markRead=1' : ''}`, undefined, () => {
       const s = loadStaticStore();
       const contact = requireFallbackContact(s.contacts, contactId);
@@ -1018,8 +1090,67 @@ export const api = {
         messages: s.messages.filter((m) => m.contactId === contact.id),
         memories: s.memories.filter((m) => m.contactId === contact.id),
         instructions: (s.contactAiInstructions || []).filter((i) => i.contactId === contact.id),
+        summary: (s.summaries || []).find((sum) => sum.contactId === contact.id) || null,
       };
     }),
+
+  syncOlderMessages: (contactId: string, limit = 50) =>
+    request<{
+      syncResult: {
+        syncedMessages: number;
+        oldestTelegramMessageId: number | null;
+        hasMore: boolean;
+        floodWaitSeconds: number | null;
+      };
+      messages: MessageRecord[];
+      summary: ConversationSummaryRecord | null;
+      memories: MemoryItem[];
+    }>(
+      `/api/conversations/${contactId}/sync-older`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ limit }),
+      },
+      () => {
+        const s = loadStaticStore();
+        return {
+          syncResult: {
+            syncedMessages: 0,
+            oldestTelegramMessageId: null,
+            hasMore: false,
+            floodWaitSeconds: null,
+          },
+          messages: s.messages.filter((m) => m.contactId === contactId),
+          summary: (s.summaries || []).find((sum) => sum.contactId === contactId) || null,
+          memories: s.memories.filter((m) => m.contactId === contactId),
+        };
+      }
+    ),
+
+  getDatabaseStorageInfo: () =>
+    request<DatabaseStorageInfo>('/api/database/backups', undefined, () => {
+      const s = loadStaticStore();
+      return {
+        dbPath: 'browser-localStorage-fallback',
+        backupDir: 'N/A (static preview)',
+        dbSizeBytes: 0,
+        totalContacts: s.contacts.length,
+        totalMessages: s.messages.length,
+        totalMemories: s.memories.length,
+        totalSummaries: (s.summaries || []).length,
+        backups: [],
+      };
+    }),
+
+  createDatabaseBackup: () =>
+    request<{ backup: DatabaseBackupInfo; storage: DatabaseStorageInfo }>(
+      '/api/database/backup',
+      { method: 'POST' },
+      () => {
+        throw new Error('SQLite backups require the Node.js server running (npm start).');
+      }
+    ),
 
   markConversationRead: (contactId: string) =>
     request<{ contact: ContactRecord }>(

@@ -129,8 +129,8 @@ export const TelegramConnectionView: React.FC<TelegramConnectionViewProps> = ({
       setPassword('');
       setInfo(
         revoke
-          ? 'Account disconnected and encrypted MTProto session wiped from storage.'
-          : 'Client disconnected.'
+          ? 'Telegram auth revoked. All stored conversations, summaries, AI Guide instructions, and memories remain permanently preserved in SQLite.'
+          : 'Client disconnected safely. Encrypted Telegram session and all conversation memory remain saved.'
       );
     } catch (err) {
       setError((err as Error).message);
@@ -433,7 +433,7 @@ export const TelegramConnectionView: React.FC<TelegramConnectionViewProps> = ({
                 <strong>FloodWait &amp; Spam Limits:</strong> Telegram enforces strict rate limits on user accounts. Unsolicited bulk messaging or rapid automated replies can trigger <span className="font-mono">FLOOD_WAIT</span> delays or account restrictions.
               </li>
               <li>
-                <strong>2FA &amp; Session Security:</strong> Never share your <span className="font-mono">StringSession</span>. Each assistant stores its encrypted session isolated per assistant and revokes instantly on disconnect.
+                <strong>2FA &amp; Permanent Conversation Memory:</strong> Never share your <span className="font-mono">StringSession</span>. Disconnecting or switching accounts preserves all conversation history, AI Guide instructions, summaries, and memories permanently in SQLite scoped by Telegram Account ID.
               </li>
               <li>
                 <strong>Always-On Hosting Required for 24/7 Replies:</strong> MTProto user connections stay open inside the backend server process. Free sleep tiers (like Render Free) pause processes after 15 minutes of HTTP inactivity; always-on hosting keeps workers online continuously.
